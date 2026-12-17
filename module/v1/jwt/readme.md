@@ -1,6 +1,7 @@
 # module/v1/jwt — JWT HS256
 
-Status: **planned** (belum ada implementasi).
+Status: **implemented** — `SignOp` dan `VerifyOp` lulus conformance, vektor
+HS256, tamper test, fail-closed buffer, dan test grace dual-ref.
 
 Module adaptor untuk menandatangani dan memverifikasi JWT HS256. Plaintext
 adalah kunci HMAC; kunci tidak pernah keluar dari enclave.
@@ -14,8 +15,8 @@ Registry:
 
 | Op | Input (`in`) | Output | Error |
 | --- | --- | --- | --- |
-| `jwt-hs256` | JSON object claims, atau byte apa pun | compact JWT `header.payload.signature` | hanya error internal/ctx |
-| `jwt-hs256-verify` | compact JWT | payload JSON hasil verifikasi, atau `{"valid":false,...}` | hanya error internal/ctx |
+| `jwt-hs256` | JSON object claims, atau byte apa pun | compact JWT `header.payload.signature` | `ErrBufferDestroyed`, `ErrEmptyKey`, error ctx |
+| `jwt-hs256-verify` | compact JWT | payload JSON hasil verifikasi, atau `{"valid":false,"reason":"..."}` | `ErrBufferDestroyed`, `ErrEmptyKey`, error ctx |
 
 Aturan:
 
@@ -23,10 +24,14 @@ Aturan:
 - Header tetap `{"alg":"HS256","typ":"JWT"}`.
 - Input non-JSON dibungkus menjadi `{"data":"<base64url>"}` supaya op menerima
   byte apa pun dan tetap lolos `ConformanceOp`.
-- Verifikasi memakai `hmac.Equal` (constant-time); token invalid menghasilkan
+- Verifikasi memakai `hmac.Equal` (constant-time); token invalid (malformed,
+  signature salah, `alg` selain HS256, payload bukan JSON valid) menghasilkan
   `valid:false` tanpa error, bukan panic.
-- Buffer nil/destroyed → `secret.ErrBufferDestroyed`.
+- Buffer nil/destroyed → `secret.ErrBufferDestroyed`; kunci kosong →
+  `ErrEmptyKey` (fail-closed, dicek sebelum parsing token).
 - Klaim tidak divalidasi (mis. `exp`); itu kebijakan caller.
+- Type yang diekspor: `SignOp{}`, `VerifyOp{}`, konstanta `SignOpName`
+  (`jwt-hs256`), `VerifyOpName` (`jwt-hs256-verify`), `ErrEmptyKey`.
 
 ## Rotasi & grace period
 
@@ -45,15 +50,16 @@ Aturan:
 - `adaptortest.ConformanceOp(t, SignOp{}, []byte("sample-secret-material"))`.
 - `ConformanceOp` juga valid untuk verify karena token invalid menghasilkan
   hasil `valid:false`, bukan error.
-- Vektor uji HS256, token tampered, dan pemastian hasil tidak mengandung byte
-  kunci.
-- Grace: token dari kunci versi lama terverifikasi lewat `Ref{Version: lama}`;
-  token baru terverifikasi dengan latest.
+- Vektor uji HS256 (jwt.io), token tampered/wrong key/malformed/`alg:none`,
+  payload non-JSON wrapper, buffer destroyed, kunci kosong, ctx batal, akses
+  konkuren (`-race`), dan pemastian hasil tidak mengandung byte kunci.
+- Grace: token dari kunci versi lama gagal dengan kunci baru lalu
+  terverifikasi lewat `Ref{Version: lama}`; token baru terverifikasi dengan
+  latest. Ini pola dual-ref di caller.
 
-## TODO
+## Status TODO
 
-- [ ] `go.mod` + `go get` upstream
-- [ ] `SignOp` (`jwt-hs256`)
-- [ ] `VerifyOp` (`jwt-hs256-verify`)
-- [ ] conformance + vector test
-- [ ] test grace dual-ref
+- [x] `go.mod` + upstream `secret-plugable-adaptor`
+- [x] `SignOp` (`jwt-hs256`)
+- [x] `VerifyOp` (`jwt-hs256-verify`)
+- [x] conformance + vector test + fail-closed + grace dual-ref
