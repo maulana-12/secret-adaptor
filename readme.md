@@ -13,8 +13,9 @@ Core, locked-RAM enclave, envelope `spa1`, dan `KeyProvider` tetap milik
 upstream. Repo ini **tidak** menyalin atau mem-fork core; setiap adaptor
 mengimpor API publik upstream sebagai library.
 
-> **Status: implementasi dimulai.** GSM (`vault/v1/google-secret`) core sudah
-> diimplementasikan dan lulus conformance test; adaptor lain masih planned.
+> **Status: implementasi dimulai.** GSM (`vault/v1/google-secret`) sudah
+> lengkap (`Name`, `Get`, `Version`, `Put`, `Watch` Pub/Sub + integration
+> test) dan lulus conformance test; adaptor lain masih planned.
 > Lihat [matriks adaptor](#matriks-adaptor).
 
 ## Layout
@@ -26,7 +27,7 @@ mengimpor API publik upstream sebagai library.
 ├── scripts/check.sh             # build/vet/test semua modul
 ├── vault/
 │   └── v1/
-│       ├── google-secret/       # GSM (core implemented; Watcher pending)
+│       ├── google-secret/       # GSM (implemented: Get/Put/Version/Watch)
 │       ├── hashicorp/           # HashiCorp Vault KV v2 (planned)
 │       └── others/              # bucket: adaptor vault baru
 └── module/
@@ -59,7 +60,7 @@ dalamnya sebagai satu direktori = satu modul.
 
 | Path | Registry (`Name()`) | Kontrak wajib | Capability opsional (rencana) | Status |
 | --- | --- | --- | --- | --- |
-| `vault/v1/google-secret` | `gsm` | `Name`, `Get` | `Versioner`, `Writer` (done), `Watcher` Pub/Sub (pending) | implemented (core) |
+| `vault/v1/google-secret` | `gsm` | `Name`, `Get` | `Versioner`, `Writer`, `Watcher` (Pub/Sub) | implemented |
 | `vault/v1/hashicorp` | `vault` | `Name`, `Get` | `Versioner`, `Writer` | planned |
 | `vault/v1/others/<backend>` | pilih sendiri | `Name`, `Get` | sesuai backend | bucket |
 | `module/v1/jwt` | `jwt-hs256`, `jwt-hs256-verify` | `Name`, `Run` | — | planned |

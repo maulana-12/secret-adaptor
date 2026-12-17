@@ -1,7 +1,8 @@
 # vault/v1/google-secret — Google Secret Manager
 
-Status: **core implemented** — `Name`, `Get`, `Version`, `Put`, dan test
-conformance/grace sudah ada. `Watcher` (Pub/Sub) belum diimplementasikan.
+Status: **implemented** — `Name`, `Get`, `Version`, `Put`, `Watch` (Pub/Sub),
+test conformance/grace/watcher, dan integration test (`//go:build integration`)
+sudah ada.
 
 Adaptor vault untuk
 [Google Secret Manager](https://cloud.google.com/secret-manager).
@@ -15,11 +16,11 @@ Registry name: `gsm`, package Go `gsm`.
 | `Get(ctx, ref)` | selesai | `AccessSecretVersion`; payload envelope dikembalikan apa adanya |
 | `Version(ctx, ref)` | selesai | `GetSecretVersion`; mengembalikan nomor versi terbaru (atau versi eksplisit) |
 | `Put(ctx, ref, buf)` | selesai | `AddSecretVersion`; auto-create secret bila belum ada; ciphertext dikirim apa adanya |
-| `Watch(ctx, ref)` | pending (opsional) | Pub/Sub `SECRET_VERSION_ADDED` → `secret.EventNotify` |
+| `Watch(ctx, ref)` | selesai | Pub/Sub `SECRET_VERSION_ADD` → `secret.Event{Reason: EventNotify}` metadata-only |
 | `Rotate` | tidak | GSM tidak menghasilkan nilai baru sendiri |
 
-`Adaptor` mengimplementasikan `secret.Adaptor`, `secret.Writer`, dan
-`secret.Versioner`.
+`Adaptor` mengimplementasikan `secret.Adaptor`, `secret.Writer`,
+`secret.Versioner`, dan `secret.Watcher`.
 
 ## Pemetaan
 
@@ -43,7 +44,7 @@ Registry name: `gsm`, package Go `gsm`.
 
 - Rotasi nilai: `hub.Rotate` → `Writer.Put` (`AddSecretVersion`) membuat versi
   baru; versi lama tetap disimpan. Deteksi perubahan: `Watcher` Pub/Sub
-  `SECRET_VERSION_ADDED` (opsional, pending) dan `Versioner` polling.
+  `SECRET_VERSION_ADD` dan `Versioner` polling.
 - Tidak ada `Rotator`: GSM tidak menghasilkan nilai baru sendiri.
 - Grace: `Get(ref.Version = <lama>)` tetap berhasil selama versi ada; versi
   yang sudah dihancurkan/kedaluwarsa → error `ErrNotFound` + payload `nil`
@@ -59,8 +60,9 @@ Registry name: `gsm`, package Go `gsm`.
 ```go
 type Config struct {
     ProjectID    string
-    Client       Client // interface; *secretmanager.Client memenuhinya
-    Subscription string // opsional, reserved untuk Watcher
+    Client       Client               // interface; *secretmanager.Client memenuhinya
+    Subscription string               // opsional; ID pendek atau projects/<p>/subscriptions/<id>
+    Receiver     NotificationReceiver // opsional untuk test (default: Pub/Sub v2 client)
 }
 
 func New(ctx context.Context, cfg Config) (*Adaptor, error)
@@ -68,9 +70,32 @@ func SecretID(key string) (string, error)
 ```
 
 - Bila `Client` nil, `New` membuat `*secretmanager.Client` dengan Application
-  Default Credentials; panggil `Close()` saat shutdown.
-- Bila `Client` di-inject (fake/emulator), adaptor tidak menutupnya.
+  Default Credentials; bila `Subscription` diisi dan `Receiver` nil, `New` juga
+  membuat `*pubsub.Client` (v2) dengan ADC. Panggil `Close()` saat shutdown;
+  client yang di-inject tidak ditutup.
+- `Subscription` menerima ID pendek (project = `ProjectID`) atau resource name
+  penuh `projects/<project>/subscriptions/<id>` (boleh beda project). Format
+  lain ditolak dengan `ErrInvalidSubscription`.
 - Tidak ada kunci envelope di sini: itu milik `KeyProvider` Hub.
+
+## Watcher (Pub/Sub)
+
+- `Watch(ctx, ref)` berlangganan event `SECRET_VERSION_ADD`; event untuk secret
+  lain / tipe event lain diabaikan. Atribut `secretId` dan `versionId` dipetakan
+  ke `secret.Event{Ref, OldVersion, NewVersion, Reason: EventNotify}`.
+- `OldVersion` di-seed dari `Version(ctx, ref)` best-effort saat `Watch` dimulai
+  (kosong bila belum diketahui/secret belum ada) dan diperbarui dari event
+  berikutnya.
+- Satu subscription hanya menjalankan **satu** `Receive` aktif per adaptor
+  (aturan Pub/Sub); semua `Watch` berbagi receive loop itu dan event di-fan-out
+  ke watcher dengan secret ID yang cocok.
+- Event metadata-only (data pesan diabaikan), pengiriman ke channel
+  non-blocking (buffer 16; event bisa di-drop bila subscriber lambat — polling
+  `Versioner` tetap menjadi fallback), `stop` idempoten, dan `ctx` batal
+  menutup channel otomatis.
+- Bila `Subscription` kosong, `Watch` tetap mengembalikan channel idle yang
+  tidak pernah mengirim event sampai `stop`/`ctx` batal (valid menurut
+  conformance; Hub memakai `Versioner` polling).
 
 ## Test
 
@@ -82,14 +107,19 @@ func SecretID(key string) (string, error)
 - Rotasi & grace: versi lama tetap terbaca setelah `Put` versi baru; versi
   destroyed → `ErrNotFound` + payload `nil`; `Put` tidak men-destroy versi;
   ciphertext re-seal roundtrip byte-identical.
-- Integration test (build tag `integration`) belum ditambahkan; rencananya
-  hanya jika `GOOGLE_CLOUD_PROJECT` tersedia dan tidak jalan di CI default.
+- Test watcher: event metadata-only untuk secret yang cocok, filter secret/event
+  lain, old/new version, shared receive/fan-out, `stop` idempoten, `ctx` batal,
+  dan mode idle saat `Subscription` kosong.
+- Integration test (`//go:build integration`) ada di `integration_test.go`;
+  butuh `GOOGLE_CLOUD_PROJECT` + ADC, skip bila env tidak ada, dan tidak jalan
+  di CI default. Jalankan:
+  `GOOGLE_CLOUD_PROJECT=my-project go test -tags integration -run TestIntegrationGSM ./...`
 
-## TODO
+## Status TODO
 
-- [x] `go.mod` + SDK (`cloud.google.com/go/secretmanager`, upstream)
+- [x] `go.mod` + SDK (`cloud.google.com/go/secretmanager`, `cloud.google.com/go/pubsub/v2`, upstream)
 - [x] implementasi `Name`/`Get`
 - [x] `Versioner` + `Writer`
-- [ ] `Watcher` Pub/Sub (opsional; butuh `cloud.google.com/go/pubsub`)
-- [x] conformance test + test rotasi/grace
-- [ ] integration test (`//go:build integration`)
+- [x] `Watcher` Pub/Sub (shared receive + fan-out + test)
+- [x] conformance test + test rotasi/grace + test watcher
+- [x] integration test (`//go:build integration`)

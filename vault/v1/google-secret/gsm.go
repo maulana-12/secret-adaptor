@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"strings"
 
+	pubsub "cloud.google.com/go/pubsub/v2"
 	secretmanager "cloud.google.com/go/secretmanager/apiv1"
 	"cloud.google.com/go/secretmanager/apiv1/secretmanagerpb"
 	"github.com/googleapis/gax-go/v2"
@@ -35,6 +36,9 @@ var (
 	// ErrVersionDestroyed is returned by Version when the reported version is
 	// in the DESTROYED state.
 	ErrVersionDestroyed = errors.New("gsm: secret version destroyed")
+	// ErrInvalidSubscription is returned when Config.Subscription is neither a
+	// subscription ID nor a projects/<project>/subscriptions/<id> resource name.
+	ErrInvalidSubscription = errors.New("gsm: invalid subscription")
 )
 
 // Client is the subset of *secretmanager.Client used by the adaptor. It is an
@@ -54,16 +58,27 @@ type Config struct {
 	// using Application Default Credentials. The adaptor closes a client it
 	// created itself.
 	Client Client
-	// Subscription is reserved for the optional Pub/Sub Watcher capability.
+	// Subscription enables the optional Pub/Sub Watcher capability. It may be
+	// a short subscription ID (resolved in ProjectID) or a full resource name
+	// "projects/<project>/subscriptions/<id>". When empty, Watch returns an
+	// idle channel and emits no events (Hub falls back to Versioner polling).
 	Subscription string
+	// Receiver overrides the Pub/Sub notification source. It is intended for
+	// tests; when nil and Subscription is set, New creates a Pub/Sub client
+	// using Application Default Credentials.
+	Receiver NotificationReceiver
 }
 
 // Adaptor is a secret backend adaptor for Google Secret Manager.
-// It implements secret.Adaptor, secret.Writer, and secret.Versioner.
+// It implements secret.Adaptor, secret.Writer, secret.Versioner, and
+// secret.Watcher.
 type Adaptor struct {
-	projectID string
-	client    Client
-	closer    func() error
+	projectID    string
+	client       Client
+	receiver     NotificationReceiver
+	subscription string
+	watch        *watchState
+	closers      []func() error
 }
 
 // New constructs a GSM adaptor. If cfg.Client is nil it creates a client with
@@ -76,33 +91,64 @@ func New(ctx context.Context, cfg Config) (*Adaptor, error) {
 	if strings.ContainsAny(cfg.ProjectID, "/\x00\r\n") {
 		return nil, fmt.Errorf("%w: invalid project id %q", ErrInvalidRef, cfg.ProjectID)
 	}
-	if cfg.Client != nil {
-		return &Adaptor{projectID: cfg.ProjectID, client: cfg.Client}, nil
-	}
-	client, err := secretmanager.NewClient(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("gsm: create client: %w", err)
-	}
-	return &Adaptor{
+	a := &Adaptor{
 		projectID: cfg.ProjectID,
-		client:    client,
-		closer:    client.Close,
-	}, nil
+		watch:     newWatchState(),
+	}
+	if cfg.Client != nil {
+		a.client = cfg.Client
+	} else {
+		client, err := secretmanager.NewClient(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("gsm: create client: %w", err)
+		}
+		a.client = client
+		a.closers = append(a.closers, client.Close)
+	}
+	if cfg.Subscription != "" {
+		subProject, subID, err := parseSubscription(cfg.Subscription, cfg.ProjectID)
+		if err != nil {
+			_ = a.Close()
+			return nil, err
+		}
+		a.subscription = subID
+		if cfg.Receiver != nil {
+			a.receiver = cfg.Receiver
+		} else {
+			pubsubClient, err := pubsub.NewClient(ctx, subProject)
+			if err != nil {
+				_ = a.Close()
+				return nil, fmt.Errorf("gsm: create pubsub client: %w", err)
+			}
+			a.receiver = &pubsubReceiver{client: pubsubClient}
+			a.closers = append(a.closers, pubsubClient.Close)
+		}
+	}
+	return a, nil
 }
 
 // Name implements secret.Adaptor. It is the registry key used by Ref.Adaptor
 // and Hub.SetDefault.
 func (a *Adaptor) Name() string { return RegistryName }
 
-// Close releases the SDK client if it was created by New. It is a no-op when
-// the client was injected by the caller.
+// Close releases SDK clients created by New (Secret Manager and Pub/Sub). It
+// is a no-op for injected clients.
 func (a *Adaptor) Close() error {
-	if a == nil || a.closer == nil {
+	if a == nil {
 		return nil
 	}
-	closer := a.closer
-	a.closer = nil
-	return closer()
+	closers := a.closers
+	a.closers = nil
+	var first error
+	for _, closer := range closers {
+		if closer == nil {
+			continue
+		}
+		if err := closer(); err != nil && first == nil {
+			first = err
+		}
+	}
+	return first
 }
 
 // Get implements secret.Adaptor. It reads the opaque envelope ciphertext for

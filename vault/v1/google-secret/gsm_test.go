@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	secretmanager "cloud.google.com/go/secretmanager/apiv1"
 	"cloud.google.com/go/secretmanager/apiv1/secretmanagerpb"
@@ -503,3 +504,311 @@ func TestConcurrentReadsAndWrites(t *testing.T) {
 // Keep the SDK import referenced so the compile-time assertion below proves
 // *secretmanager.Client satisfies Client.
 var _ Client = (*secretmanager.Client)(nil)
+
+// fakeReceiver is a NotificationReceiver driven directly by tests.
+type fakeReceiver struct {
+	mu      sync.Mutex
+	sub     string
+	handle  func(context.Context, map[string]string, []byte)
+	calls   int
+	gen     int
+	started chan struct{}
+}
+
+func newFakeReceiver() *fakeReceiver {
+	return &fakeReceiver{started: make(chan struct{}, 8)}
+}
+
+func (f *fakeReceiver) Receive(ctx context.Context, subscription string, handle func(context.Context, map[string]string, []byte)) error {
+	f.mu.Lock()
+	f.sub = subscription
+	f.handle = handle
+	f.calls++
+	f.gen++
+	gen := f.gen
+	f.mu.Unlock()
+
+	select {
+	case f.started <- struct{}{}:
+	default:
+	}
+	<-ctx.Done()
+
+	f.mu.Lock()
+	if f.gen == gen {
+		f.handle = nil
+	}
+	f.mu.Unlock()
+	return nil
+}
+
+func (f *fakeReceiver) waitStarted(t *testing.T) {
+	t.Helper()
+	select {
+	case <-f.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("notification receiver did not start")
+	}
+}
+
+func (f *fakeReceiver) subscription() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.sub
+}
+
+func (f *fakeReceiver) callCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls
+}
+
+func (f *fakeReceiver) emit(attrs map[string]string, data []byte) {
+	f.mu.Lock()
+	handle := f.handle
+	f.mu.Unlock()
+	if handle != nil {
+		handle(context.Background(), attrs, data)
+	}
+}
+
+func newWatcherAdaptor(t *testing.T, subscription string) (*Adaptor, *fakeClient, *fakeReceiver) {
+	t.Helper()
+	fc := newFakeClient("test-project")
+	fr := newFakeReceiver()
+	a, err := New(context.Background(), Config{
+		ProjectID:    "test-project",
+		Client:       fc,
+		Subscription: subscription,
+		Receiver:     fr,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	return a, fc, fr
+}
+
+func versionAddedAttrs(secretResource, version string, extra map[string]string) map[string]string {
+	attrs := map[string]string{
+		"eventType":  "SECRET_VERSION_ADD",
+		"dataFormat": "JSON_API_V1",
+		"secretId":   secretResource,
+		"versionId":  secretResource + "/versions/" + version,
+		"timestamp":  "2026-12-17T00:00:00Z",
+	}
+	for k, v := range extra {
+		attrs[k] = v
+	}
+	return attrs
+}
+
+func waitEvent(t *testing.T, events <-chan secret.Event) secret.Event {
+	t.Helper()
+	select {
+	case ev := <-events:
+		return ev
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for watcher event")
+		return secret.Event{}
+	}
+}
+
+func expectNoEvent(t *testing.T, events <-chan secret.Event) {
+	t.Helper()
+	select {
+	case ev := <-events:
+		t.Fatalf("unexpected event: %+v", ev)
+	case <-time.After(50 * time.Millisecond):
+	}
+}
+
+func waitClosed(t *testing.T, events <-chan secret.Event) {
+	t.Helper()
+	deadline := time.After(2 * time.Second)
+	for {
+		select {
+		case _, ok := <-events:
+			if !ok {
+				return
+			}
+		case <-deadline:
+			t.Fatal("watcher events channel was not closed")
+		}
+	}
+}
+
+func TestParseSubscription(t *testing.T) {
+	project, id, err := parseSubscription("projects/other-project/subscriptions/my-sub", "default")
+	if err != nil || project != "other-project" || id != "my-sub" {
+		t.Fatalf("parse full = (%q, %q, %v)", project, id, err)
+	}
+	project, id, err = parseSubscription("short-sub", "default")
+	if err != nil || project != "default" || id != "short-sub" {
+		t.Fatalf("parse short = (%q, %q, %v)", project, id, err)
+	}
+	for _, bad := range []string{"", "projects/p/topics/t", "projects//subscriptions/s", "projects/p/subscriptions/", "a/b"} {
+		if _, _, err := parseSubscription(bad, "default"); !errors.Is(err, ErrInvalidSubscription) {
+			t.Fatalf("parseSubscription(%q) error = %v, want ErrInvalidSubscription", bad, err)
+		}
+	}
+}
+
+func TestNewInvalidSubscription(t *testing.T) {
+	fc := newFakeClient("test-project")
+	_, err := New(context.Background(), Config{
+		ProjectID:    "test-project",
+		Client:       fc,
+		Subscription: "projects/test-project/topics/not-a-sub",
+		Receiver:     newFakeReceiver(),
+	})
+	if !errors.Is(err, ErrInvalidSubscription) {
+		t.Fatalf("New invalid subscription error = %v, want ErrInvalidSubscription", err)
+	}
+}
+
+func TestWatcherDisabledIsIdle(t *testing.T) {
+	a, _ := newTestAdaptor(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	events, stop, err := a.Watch(ctx, secret.Ref{Adaptor: "gsm", Key: "idle-key"})
+	if err != nil {
+		t.Fatalf("Watch: %v", err)
+	}
+	if events == nil || stop == nil {
+		t.Fatal("Watch must return a channel and stop function")
+	}
+	expectNoEvent(t, events)
+	if err := stop(); err != nil {
+		t.Fatalf("stop: %v", err)
+	}
+	if err := stop(); err != nil {
+		t.Fatalf("second stop: %v", err)
+	}
+	waitClosed(t, events)
+}
+
+func TestWatcherMetadataEvents(t *testing.T) {
+	a, _, fr := newWatcherAdaptor(t, "projects/test-project/subscriptions/notif-sub")
+	ref := secret.Ref{Adaptor: "gsm", Key: "watcher/key"}
+	put(t, a, ref, []byte("spa1|v1"))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	events, stop, err := a.Watch(ctx, ref)
+	if err != nil {
+		t.Fatalf("Watch: %v", err)
+	}
+	fr.waitStarted(t)
+	if got := fr.subscription(); got != "notif-sub" {
+		t.Fatalf("subscription = %q, want notif-sub", got)
+	}
+
+	sid, err := SecretID(ref.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secretRes := "projects/test-project/secrets/" + sid
+
+	// Unrelated secret and other event types must be ignored.
+	fr.emit(versionAddedAttrs("projects/test-project/secrets/other", "9", nil), nil)
+	fr.emit(versionAddedAttrs(secretRes, "2", map[string]string{"eventType": "SECRET_VERSION_DESTROY"}), nil)
+	fr.emit(versionAddedAttrs(secretRes, "2", map[string]string{"eventType": "SECRET_ROTATE"}), nil)
+	fr.emit(map[string]string{"eventType": "SECRET_VERSION_ADD", "secretId": "projects/wrong/secrets/" + sid, "versionId": "projects/wrong/secrets/" + sid + "/versions/2"}, nil)
+	fr.emit(map[string]string{"eventType": "SECRET_VERSION_ADD", "secretId": secretRes, "versionId": secretRes + "/versions/"}, nil)
+	expectNoEvent(t, events)
+
+	fr.emit(versionAddedAttrs(secretRes, "2", nil), []byte(`{"name":"metadata-only"}`))
+	ev := waitEvent(t, events)
+	if ev.Ref != ref {
+		t.Fatalf("event ref = %+v, want %+v", ev.Ref, ref)
+	}
+	if ev.OldVersion != "1" || ev.NewVersion != "2" || ev.Reason != secret.EventNotify {
+		t.Fatalf("event = %+v, want old=1 new=2 notify", ev)
+	}
+
+	fr.emit(versionAddedAttrs(secretRes, "3", nil), nil)
+	ev = waitEvent(t, events)
+	if ev.OldVersion != "2" || ev.NewVersion != "3" || ev.Reason != secret.EventNotify {
+		t.Fatalf("second event = %+v, want old=2 new=3 notify", ev)
+	}
+
+	if err := stop(); err != nil {
+		t.Fatalf("stop: %v", err)
+	}
+	if err := stop(); err != nil {
+		t.Fatalf("second stop: %v", err)
+	}
+	waitClosed(t, events)
+	fr.emit(versionAddedAttrs(secretRes, "4", nil), nil) // must not panic or deliver
+}
+
+func TestWatcherSharedReceiveAndFanout(t *testing.T) {
+	a, _, fr := newWatcherAdaptor(t, "shared-sub")
+	refA := secret.Ref{Adaptor: "gsm", Key: "key-a"}
+	refB := secret.Ref{Adaptor: "gsm", Key: "key-b"}
+	put(t, a, refA, []byte("a1"))
+	put(t, a, refB, []byte("b1"))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	eventsA, stopA, err := a.Watch(ctx, refA)
+	if err != nil {
+		t.Fatalf("Watch A: %v", err)
+	}
+	fr.waitStarted(t)
+	eventsB, stopB, err := a.Watch(ctx, refB)
+	if err != nil {
+		t.Fatalf("Watch B: %v", err)
+	}
+	if got := fr.callCount(); got != 1 {
+		t.Fatalf("Receive calls = %d, want 1 shared loop", got)
+	}
+
+	sidA, _ := SecretID(refA.Key)
+	sidB, _ := SecretID(refB.Key)
+	fr.emit(versionAddedAttrs("projects/test-project/secrets/"+sidB, "2", nil), nil)
+	evB := waitEvent(t, eventsB)
+	if evB.Ref.Key != refB.Key || evB.OldVersion != "1" || evB.NewVersion != "2" {
+		t.Fatalf("event B = %+v", evB)
+	}
+	expectNoEvent(t, eventsA)
+
+	// Stopping one watcher must not disturb the shared receive loop.
+	if err := stopA(); err != nil {
+		t.Fatalf("stop A: %v", err)
+	}
+	waitClosed(t, eventsA)
+	fr.emit(versionAddedAttrs("projects/test-project/secrets/"+sidA, "2", nil), nil)
+	expectNoEvent(t, eventsB)
+	fr.emit(versionAddedAttrs("projects/test-project/secrets/"+sidB, "3", nil), nil)
+	evB = waitEvent(t, eventsB)
+	if evB.OldVersion != "2" || evB.NewVersion != "3" {
+		t.Fatalf("event B second = %+v", evB)
+	}
+	if err := stopB(); err != nil {
+		t.Fatalf("stop B: %v", err)
+	}
+	waitClosed(t, eventsB)
+}
+
+func TestWatcherContextCancel(t *testing.T) {
+	a, _, fr := newWatcherAdaptor(t, "ctx-sub")
+	ref := secret.Ref{Adaptor: "gsm", Key: "ctx-watch"}
+	put(t, a, ref, []byte("v1"))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	events, stop, err := a.Watch(ctx, ref)
+	if err != nil {
+		t.Fatalf("Watch: %v", err)
+	}
+	fr.waitStarted(t)
+	cancel()
+	waitClosed(t, events)
+	if err := stop(); err != nil {
+		t.Fatalf("stop after cancel: %v", err)
+	}
+
+	if _, _, err := a.Watch(context.Background(), secret.Ref{Adaptor: "gsm", Key: ""}); !errors.Is(err, ErrInvalidRef) {
+		t.Fatalf("Watch empty key error = %v, want ErrInvalidRef", err)
+	}
+}
