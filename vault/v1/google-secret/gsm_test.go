@@ -1,0 +1,505 @@
+package gsm
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+
+	secretmanager "cloud.google.com/go/secretmanager/apiv1"
+	"cloud.google.com/go/secretmanager/apiv1/secretmanagerpb"
+	"github.com/googleapis/gax-go/v2"
+	"github.com/maulana-12/secret-plugable-adaptor/adaptortest"
+	"github.com/maulana-12/secret-plugable-adaptor/secret"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+)
+
+// fakeClient is an in-memory Secret Manager implementation covering the
+// subset used by the adaptor (access/add/get-version/create). It stores the
+// exact bytes passed to AddSecretVersion, mirroring the proto bytes contract.
+type fakeVersion struct {
+	payload []byte
+	state   secretmanagerpb.SecretVersion_State
+}
+
+type fakeSecret struct {
+	versions []*fakeVersion
+}
+
+type fakeClient struct {
+	mu          sync.Mutex
+	project     string
+	secrets     map[string]*fakeSecret
+	accessCalls []string
+	addCalls    int
+	createCalls int
+}
+
+func newFakeClient(project string) *fakeClient {
+	return &fakeClient{project: project, secrets: make(map[string]*fakeSecret)}
+}
+
+func (f *fakeClient) ctxErr(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return nil
+}
+
+func parseSecretVersionName(name string) (project, key, version string, err error) {
+	parts := strings.Split(name, "/")
+	if len(parts) != 6 || parts[0] != "projects" || parts[2] != "secrets" || parts[4] != "versions" {
+		return "", "", "", fmt.Errorf("invalid secret version name %q", name)
+	}
+	if parts[1] == "" || parts[3] == "" || parts[5] == "" {
+		return "", "", "", fmt.Errorf("invalid secret version name %q", name)
+	}
+	return parts[1], parts[3], parts[5], nil
+}
+
+func parseSecretParent(parent string) (project, key string, err error) {
+	parts := strings.Split(parent, "/")
+	if len(parts) != 4 || parts[0] != "projects" || parts[2] != "secrets" {
+		return "", "", fmt.Errorf("invalid secret parent %q", parent)
+	}
+	if parts[1] == "" || parts[3] == "" {
+		return "", "", fmt.Errorf("invalid secret parent %q", parent)
+	}
+	return parts[1], parts[3], nil
+}
+
+func parseProjectName(parent string) (string, error) {
+	parts := strings.Split(parent, "/")
+	if len(parts) != 2 || parts[0] != "projects" || parts[1] == "" {
+		return "", fmt.Errorf("invalid project parent %q", parent)
+	}
+	return parts[1], nil
+}
+
+// resolveVersion must be called with f.mu held. It returns the numeric
+// version ID and the stored version entry.
+func (f *fakeClient) resolveVersion(secretKey, version string) (string, *fakeVersion, error) {
+	sec, ok := f.secrets[secretKey]
+	if !ok || len(sec.versions) == 0 {
+		return "", nil, status.Error(codes.NotFound, "secret not found")
+	}
+	if version == "latest" || version == "" {
+		id := strconv.Itoa(len(sec.versions))
+		return id, sec.versions[len(sec.versions)-1], nil
+	}
+	n, err := strconv.Atoi(version)
+	if err != nil || n < 1 || n > len(sec.versions) {
+		return "", nil, status.Error(codes.NotFound, "secret version not found")
+	}
+	return version, sec.versions[n-1], nil
+}
+
+func (f *fakeClient) AccessSecretVersion(ctx context.Context, req *secretmanagerpb.AccessSecretVersionRequest, _ ...gax.CallOption) (*secretmanagerpb.AccessSecretVersionResponse, error) {
+	if err := f.ctxErr(ctx); err != nil {
+		return nil, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.accessCalls = append(f.accessCalls, req.GetName())
+	project, key, version, err := parseSecretVersionName(req.GetName())
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	if project != f.project {
+		return nil, status.Error(codes.NotFound, "project not found")
+	}
+	id, ver, err := f.resolveVersion(key, version)
+	if err != nil {
+		return nil, err
+	}
+	if ver.state == secretmanagerpb.SecretVersion_DESTROYED {
+		return nil, status.Error(codes.NotFound, "secret version destroyed")
+	}
+	payload := append([]byte(nil), ver.payload...)
+	if payload == nil {
+		payload = []byte{}
+	}
+	return &secretmanagerpb.AccessSecretVersionResponse{
+		Name:    fmt.Sprintf("projects/%s/secrets/%s/versions/%s", project, key, id),
+		Payload: &secretmanagerpb.SecretPayload{Data: payload},
+	}, nil
+}
+
+func (f *fakeClient) AddSecretVersion(ctx context.Context, req *secretmanagerpb.AddSecretVersionRequest, _ ...gax.CallOption) (*secretmanagerpb.SecretVersion, error) {
+	if err := f.ctxErr(ctx); err != nil {
+		return nil, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.addCalls++
+	project, key, err := parseSecretParent(req.GetParent())
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	if project != f.project {
+		return nil, status.Error(codes.NotFound, "project not found")
+	}
+	sec, ok := f.secrets[key]
+	if !ok {
+		return nil, status.Error(codes.NotFound, "secret not found")
+	}
+	payload := append([]byte(nil), req.GetPayload().GetData()...)
+	sec.versions = append(sec.versions, &fakeVersion{
+		payload: payload,
+		state:   secretmanagerpb.SecretVersion_ENABLED,
+	})
+	id := strconv.Itoa(len(sec.versions))
+	return &secretmanagerpb.SecretVersion{
+		Name:  fmt.Sprintf("projects/%s/secrets/%s/versions/%s", project, key, id),
+		State: secretmanagerpb.SecretVersion_ENABLED,
+	}, nil
+}
+
+func (f *fakeClient) GetSecretVersion(ctx context.Context, req *secretmanagerpb.GetSecretVersionRequest, _ ...gax.CallOption) (*secretmanagerpb.SecretVersion, error) {
+	if err := f.ctxErr(ctx); err != nil {
+		return nil, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	project, key, version, err := parseSecretVersionName(req.GetName())
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	if project != f.project {
+		return nil, status.Error(codes.NotFound, "project not found")
+	}
+	id, ver, err := f.resolveVersion(key, version)
+	if err != nil {
+		return nil, err
+	}
+	return &secretmanagerpb.SecretVersion{
+		Name:  fmt.Sprintf("projects/%s/secrets/%s/versions/%s", project, key, id),
+		State: ver.state,
+	}, nil
+}
+
+func (f *fakeClient) CreateSecret(ctx context.Context, req *secretmanagerpb.CreateSecretRequest, _ ...gax.CallOption) (*secretmanagerpb.Secret, error) {
+	if err := f.ctxErr(ctx); err != nil {
+		return nil, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.createCalls++
+	project, err := parseProjectName(req.GetParent())
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	if project != f.project {
+		return nil, status.Error(codes.NotFound, "project not found")
+	}
+	if req.GetSecretId() == "" || !isValidSecretID(req.GetSecretId()) {
+		return nil, status.Error(codes.InvalidArgument, "invalid secret id")
+	}
+	if _, exists := f.secrets[req.GetSecretId()]; exists {
+		return nil, status.Error(codes.AlreadyExists, "secret already exists")
+	}
+	f.secrets[req.GetSecretId()] = &fakeSecret{}
+	return &secretmanagerpb.Secret{
+		Name: fmt.Sprintf("projects/%s/secrets/%s", project, req.GetSecretId()),
+	}, nil
+}
+
+func (f *fakeClient) destroy(key, version string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n, _ := strconv.Atoi(version)
+	if sec, ok := f.secrets[key]; ok && n >= 1 && n <= len(sec.versions) {
+		sec.versions[n-1].state = secretmanagerpb.SecretVersion_DESTROYED
+	}
+}
+
+func (f *fakeClient) stored(key string) [][]byte {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	sec, ok := f.secrets[key]
+	if !ok {
+		return nil
+	}
+	out := make([][]byte, 0, len(sec.versions))
+	for _, v := range sec.versions {
+		if v.state == secretmanagerpb.SecretVersion_DESTROYED {
+			continue
+		}
+		out = append(out, append([]byte(nil), v.payload...))
+	}
+	return out
+}
+
+func newTestAdaptor(t *testing.T) (*Adaptor, *fakeClient) {
+	t.Helper()
+	fc := newFakeClient("test-project")
+	a, err := New(context.Background(), Config{ProjectID: "test-project", Client: fc})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	return a, fc
+}
+
+func put(t *testing.T, a *Adaptor, ref secret.Ref, payload []byte) {
+	t.Helper()
+	buf, err := secret.NewBuffer(append([]byte(nil), payload...))
+	if err != nil {
+		t.Skipf("locked memory unavailable: %v", err)
+	}
+	defer func() { _ = buf.Destroy() }()
+	if err := a.Put(context.Background(), ref, buf); err != nil {
+		t.Fatalf("Put(%q): %v", ref.Key, err)
+	}
+}
+
+func TestConformance(t *testing.T) {
+	a, _ := newTestAdaptor(t)
+	adaptortest.Conformance(t, a)
+}
+
+func TestName(t *testing.T) {
+	a, _ := newTestAdaptor(t)
+	if got := a.Name(); got != "gsm" {
+		t.Fatalf("Name = %q, want gsm", got)
+	}
+}
+
+func TestNewValidation(t *testing.T) {
+	if _, err := New(context.Background(), Config{}); err == nil {
+		t.Fatal("New without ProjectID must fail")
+	}
+	if _, err := New(context.Background(), Config{ProjectID: "bad/project", Client: newFakeClient("bad/project")}); !errors.Is(err, ErrInvalidRef) {
+		t.Fatalf("New invalid project error = %v, want ErrInvalidRef", err)
+	}
+}
+
+func TestSecretIDMapping(t *testing.T) {
+	cases := []struct {
+		key  string
+		want string
+	}{
+		{"my-secret", "my-secret"},
+		{"svc_jwt_1", "svc_jwt_1"},
+		{"adaptortest/conformance-writer", "spa-YWRhcHRvcnRlc3QvY29uZm9ybWFuY2Utd3JpdGVy"},
+		{"has space", "spa-aGFzIHNwYWNl"},
+		{"spa-abc", "spa-c3BhLWFiYw"},
+	}
+	for _, tc := range cases {
+		got, err := SecretID(tc.key)
+		if err != nil {
+			t.Fatalf("SecretID(%q): %v", tc.key, err)
+		}
+		if got != tc.want {
+			t.Fatalf("SecretID(%q) = %q, want %q", tc.key, got, tc.want)
+		}
+	}
+	if _, err := SecretID(""); !errors.Is(err, ErrInvalidRef) {
+		t.Fatalf("SecretID(empty) error = %v, want ErrInvalidRef", err)
+	}
+	long := strings.Repeat("a", 256)
+	if _, err := SecretID(long); !errors.Is(err, ErrInvalidRef) {
+		t.Fatalf("SecretID(long) error = %v, want ErrInvalidRef", err)
+	}
+}
+
+func TestGetMissingKey(t *testing.T) {
+	a, _ := newTestAdaptor(t)
+	blob, err := a.Get(context.Background(), secret.Ref{Adaptor: "gsm", Key: "absent"})
+	if err == nil || !errors.Is(err, ErrNotFound) {
+		t.Fatalf("Get absent error = %v, want ErrNotFound", err)
+	}
+	if blob != nil {
+		t.Fatalf("Get absent payload = %v, want nil", blob)
+	}
+}
+
+func TestGetUsesVersionAndMapping(t *testing.T) {
+	a, fc := newTestAdaptor(t)
+	ref := secret.Ref{Adaptor: "gsm", Key: "svc/key"}
+	put(t, a, ref, []byte("version-one"))
+	put(t, a, ref, []byte("version-two"))
+
+	got, err := a.Get(context.Background(), ref)
+	if err != nil || string(got) != "version-two" {
+		t.Fatalf("Get latest = (%q, %v), want version-two", got, err)
+	}
+	got, err = a.Get(context.Background(), secret.Ref{Adaptor: "gsm", Key: "svc/key", Version: "1"})
+	if err != nil || string(got) != "version-one" {
+		t.Fatalf("Get v1 = (%q, %v), want version-one", got, err)
+	}
+	id, err := SecretID("svc/key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fc.mu.Lock()
+	calls := append([]string(nil), fc.accessCalls...)
+	fc.mu.Unlock()
+	wantLatest := "projects/test-project/secrets/" + id + "/versions/latest"
+	wantV1 := "projects/test-project/secrets/" + id + "/versions/1"
+	if len(calls) != 2 || calls[0] != wantLatest || calls[1] != wantV1 {
+		t.Fatalf("AccessSecretVersion calls = %v, want [%s %s]", calls, wantLatest, wantV1)
+	}
+}
+
+func TestPutRoundTripAndNoDestroy(t *testing.T) {
+	a, fc := newTestAdaptor(t)
+	ref := secret.Ref{Adaptor: "gsm", Key: "plain-name"}
+	old := []byte("spa1|v1|ciphertext-old")
+	put(t, a, ref, old)
+	put(t, a, ref, []byte("spa1|v2|ciphertext-new"))
+
+	stored := fc.stored("plain-name")
+	if len(stored) != 2 {
+		t.Fatalf("stored versions = %d, want 2 (Put must not remove old versions)", len(stored))
+	}
+	if !bytes.Equal(stored[0], old) {
+		t.Fatalf("stored version 1 = %q, want %q", stored[0], old)
+	}
+	latest, err := a.Get(context.Background(), ref)
+	if err != nil || !bytes.Equal(latest, []byte("spa1|v2|ciphertext-new")) {
+		t.Fatalf("Get latest = (%q, %v)", latest, err)
+	}
+	if fc.createCalls != 1 {
+		t.Fatalf("CreateSecret calls = %d, want 1", fc.createCalls)
+	}
+}
+
+func TestPutDestroyedBuffer(t *testing.T) {
+	a, _ := newTestAdaptor(t)
+	ref := secret.Ref{Adaptor: "gsm", Key: "k"}
+	if err := a.Put(context.Background(), ref, nil); !errors.Is(err, secret.ErrBufferDestroyed) {
+		t.Fatalf("Put(nil) error = %v, want ErrBufferDestroyed", err)
+	}
+	buf, err := secret.NewBuffer([]byte("opaque"))
+	if err != nil {
+		t.Skipf("locked memory unavailable: %v", err)
+	}
+	_ = buf.Destroy()
+	if err := a.Put(context.Background(), ref, buf); !errors.Is(err, secret.ErrBufferDestroyed) {
+		t.Fatalf("Put(destroyed) error = %v, want ErrBufferDestroyed", err)
+	}
+}
+
+func TestVersionTracksRotation(t *testing.T) {
+	a, _ := newTestAdaptor(t)
+	ref := secret.Ref{Adaptor: "gsm", Key: "rotating-key"}
+	put(t, a, ref, []byte("v1"))
+	v1, err := a.Version(context.Background(), ref)
+	if err != nil || v1 == "" {
+		t.Fatalf("Version v1 = (%q, %v)", v1, err)
+	}
+	put(t, a, ref, []byte("v2"))
+	v2, err := a.Version(context.Background(), ref)
+	if err != nil || v2 == "" || v2 == v1 {
+		t.Fatalf("Version v2 = (%q, %v), want change from %q", v2, err, v1)
+	}
+	old, err := a.Version(context.Background(), secret.Ref{Adaptor: "gsm", Key: "rotating-key", Version: "1"})
+	if err != nil || old != v1 {
+		t.Fatalf("Version explicit v1 = (%q, %v), want %q", old, err, v1)
+	}
+	if _, err := a.Version(context.Background(), secret.Ref{Adaptor: "gsm", Key: "absent"}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("Version absent error = %v, want ErrNotFound", err)
+	}
+}
+
+func TestGracePeriodAndDestroyedVersion(t *testing.T) {
+	a, fc := newTestAdaptor(t)
+	ref := secret.Ref{Adaptor: "gsm", Key: "grace-key"}
+	oldPayload := []byte("spa1|old-envelope")
+	newPayload := []byte("spa1|new-envelope")
+	put(t, a, ref, oldPayload)
+	put(t, a, ref, newPayload)
+
+	// The old version stays readable during the grace window; explicit
+	// version pinning must not fall back to latest.
+	got, err := a.Get(context.Background(), secret.Ref{Adaptor: "gsm", Key: "grace-key", Version: "1"})
+	if err != nil || !bytes.Equal(got, oldPayload) {
+		t.Fatalf("Get old version = (%q, %v), want %q", got, err, oldPayload)
+	}
+
+	// Once the backend destroys the old version, reads fail closed with a nil
+	// payload instead of silently serving latest.
+	fc.destroy("grace-key", "1")
+	got, err = a.Get(context.Background(), secret.Ref{Adaptor: "gsm", Key: "grace-key", Version: "1"})
+	if !errors.Is(err, ErrNotFound) || got != nil {
+		t.Fatalf("Get destroyed version = (%q, %v), want nil + ErrNotFound", got, err)
+	}
+	got, err = a.Get(context.Background(), ref)
+	if err != nil || !bytes.Equal(got, newPayload) {
+		t.Fatalf("Get latest after old destroyed = (%q, %v), want %q", got, err, newPayload)
+	}
+	if _, err := a.Version(context.Background(), secret.Ref{Adaptor: "gsm", Key: "grace-key", Version: "1"}); !errors.Is(err, ErrVersionDestroyed) {
+		t.Fatalf("Version destroyed = %v, want ErrVersionDestroyed", err)
+	}
+}
+
+func TestContextCanceled(t *testing.T) {
+	a, fc := newTestAdaptor(t)
+	put(t, a, secret.Ref{Adaptor: "gsm", Key: "ctx-key"}, []byte("payload"))
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := a.Get(ctx, secret.Ref{Adaptor: "gsm", Key: "ctx-key"}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Get canceled error = %v, want context.Canceled", err)
+	}
+	if _, err := a.Version(ctx, secret.Ref{Adaptor: "gsm", Key: "ctx-key"}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Version canceled error = %v, want context.Canceled", err)
+	}
+	buf, err := secret.NewBuffer([]byte("payload"))
+	if err != nil {
+		t.Skipf("locked memory unavailable: %v", err)
+	}
+	defer func() { _ = buf.Destroy() }()
+	if err := a.Put(ctx, secret.Ref{Adaptor: "gsm", Key: "ctx-key"}, buf); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Put canceled error = %v, want context.Canceled", err)
+	}
+	_ = fc
+}
+
+func TestInvalidRef(t *testing.T) {
+	a, _ := newTestAdaptor(t)
+	if _, err := a.Get(context.Background(), secret.Ref{Key: ""}); !errors.Is(err, ErrInvalidRef) {
+		t.Fatalf("Get empty key error = %v, want ErrInvalidRef", err)
+	}
+	if _, err := a.Get(context.Background(), secret.Ref{Key: "k", Version: "../1"}); !errors.Is(err, ErrInvalidRef) {
+		t.Fatalf("Get bad version error = %v, want ErrInvalidRef", err)
+	}
+}
+
+func TestConcurrentReadsAndWrites(t *testing.T) {
+	a, _ := newTestAdaptor(t)
+	ref := secret.Ref{Adaptor: "gsm", Key: "concurrent-key"}
+	put(t, a, ref, []byte("seed"))
+
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			for j := 0; j < 5; j++ {
+				payload := []byte(fmt.Sprintf("value-%d-%d", i, j))
+				buf, err := secret.NewBuffer(append([]byte(nil), payload...))
+				if err != nil {
+					return
+				}
+				_ = a.Put(context.Background(), ref, buf)
+				_ = buf.Destroy()
+				if _, err := a.Get(context.Background(), ref); err != nil {
+					t.Errorf("Get: %v", err)
+				}
+				if _, err := a.Version(context.Background(), ref); err != nil {
+					t.Errorf("Version: %v", err)
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
+}
+
+// Keep the SDK import referenced so the compile-time assertion below proves
+// *secretmanager.Client satisfies Client.
+var _ Client = (*secretmanager.Client)(nil)

@@ -1,0 +1,298 @@
+// Package gsm implements a secret.Adaptor for Google Secret Manager.
+//
+// Secrets are stored as opaque envelope ciphertext: Get returns the payload
+// bytes verbatim and Put writes the bytes handed over by the Hub without
+// interpreting them. The adaptor never sees plaintext and never holds an
+// envelope key.
+package gsm
+
+import (
+	"context"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"strings"
+
+	secretmanager "cloud.google.com/go/secretmanager/apiv1"
+	"cloud.google.com/go/secretmanager/apiv1/secretmanagerpb"
+	"github.com/googleapis/gax-go/v2"
+	"github.com/maulana-12/secret-plugable-adaptor/secret"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+)
+
+// RegistryName is the adaptor name registered with the Hub.
+const RegistryName = "gsm"
+
+// Sentinel errors returned by the adaptor.
+var (
+	// ErrNotFound is wrapped when a secret or secret version does not exist
+	// (or has been destroyed/expired).
+	ErrNotFound = errors.New("gsm: secret not found")
+	// ErrInvalidRef is returned for a Ref with an empty or malformed key or
+	// version.
+	ErrInvalidRef = errors.New("gsm: invalid ref")
+	// ErrVersionDestroyed is returned by Version when the reported version is
+	// in the DESTROYED state.
+	ErrVersionDestroyed = errors.New("gsm: secret version destroyed")
+)
+
+// Client is the subset of *secretmanager.Client used by the adaptor. It is an
+// interface so tests (and callers with an emulator) can inject a client.
+type Client interface {
+	AccessSecretVersion(ctx context.Context, req *secretmanagerpb.AccessSecretVersionRequest, opts ...gax.CallOption) (*secretmanagerpb.AccessSecretVersionResponse, error)
+	AddSecretVersion(ctx context.Context, req *secretmanagerpb.AddSecretVersionRequest, opts ...gax.CallOption) (*secretmanagerpb.SecretVersion, error)
+	GetSecretVersion(ctx context.Context, req *secretmanagerpb.GetSecretVersionRequest, opts ...gax.CallOption) (*secretmanagerpb.SecretVersion, error)
+	CreateSecret(ctx context.Context, req *secretmanagerpb.CreateSecretRequest, opts ...gax.CallOption) (*secretmanagerpb.Secret, error)
+}
+
+// Config configures the GSM adaptor.
+type Config struct {
+	// ProjectID is the Google Cloud project that owns the secrets.
+	ProjectID string
+	// Client is an optional Secret Manager client. When nil, New creates one
+	// using Application Default Credentials. The adaptor closes a client it
+	// created itself.
+	Client Client
+	// Subscription is reserved for the optional Pub/Sub Watcher capability.
+	Subscription string
+}
+
+// Adaptor is a secret backend adaptor for Google Secret Manager.
+// It implements secret.Adaptor, secret.Writer, and secret.Versioner.
+type Adaptor struct {
+	projectID string
+	client    Client
+	closer    func() error
+}
+
+// New constructs a GSM adaptor. If cfg.Client is nil it creates a client with
+// Application Default Credentials; the adaptor then owns the client and Close
+// should be called on shutdown.
+func New(ctx context.Context, cfg Config) (*Adaptor, error) {
+	if strings.TrimSpace(cfg.ProjectID) == "" {
+		return nil, errors.New("gsm: ProjectID is required")
+	}
+	if strings.ContainsAny(cfg.ProjectID, "/\x00\r\n") {
+		return nil, fmt.Errorf("%w: invalid project id %q", ErrInvalidRef, cfg.ProjectID)
+	}
+	if cfg.Client != nil {
+		return &Adaptor{projectID: cfg.ProjectID, client: cfg.Client}, nil
+	}
+	client, err := secretmanager.NewClient(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("gsm: create client: %w", err)
+	}
+	return &Adaptor{
+		projectID: cfg.ProjectID,
+		client:    client,
+		closer:    client.Close,
+	}, nil
+}
+
+// Name implements secret.Adaptor. It is the registry key used by Ref.Adaptor
+// and Hub.SetDefault.
+func (a *Adaptor) Name() string { return RegistryName }
+
+// Close releases the SDK client if it was created by New. It is a no-op when
+// the client was injected by the caller.
+func (a *Adaptor) Close() error {
+	if a == nil || a.closer == nil {
+		return nil
+	}
+	closer := a.closer
+	a.closer = nil
+	return closer()
+}
+
+// Get implements secret.Adaptor. It reads the opaque envelope ciphertext for
+// ref and returns the payload bytes verbatim. A missing secret or version
+// returns a nil payload and an error wrapping ErrNotFound.
+func (a *Adaptor) Get(ctx context.Context, ref secret.Ref) ([]byte, error) {
+	if err := validateRef(ref); err != nil {
+		return nil, err
+	}
+	key, err := SecretID(ref.Key)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := a.client.AccessSecretVersion(ctx, &secretmanagerpb.AccessSecretVersionRequest{
+		Name: a.versionName(key, ref.Version),
+	})
+	if err != nil {
+		return nil, a.wrapError("get", ref, err)
+	}
+	data := resp.GetPayload().GetData()
+	if len(data) == 0 {
+		return []byte{}, nil
+	}
+	return append([]byte(nil), data...), nil
+}
+
+// Version implements secret.Versioner. It reports the numeric version ID of
+// ref (latest when ref.Version is empty). The identifier changes whenever a
+// new secret version is added via Put.
+func (a *Adaptor) Version(ctx context.Context, ref secret.Ref) (string, error) {
+	if err := validateRef(ref); err != nil {
+		return "", err
+	}
+	key, err := SecretID(ref.Key)
+	if err != nil {
+		return "", err
+	}
+	resp, err := a.client.GetSecretVersion(ctx, &secretmanagerpb.GetSecretVersionRequest{
+		Name: a.versionName(key, ref.Version),
+	})
+	if err != nil {
+		return "", a.wrapError("version", ref, err)
+	}
+	if resp.GetState() == secretmanagerpb.SecretVersion_DESTROYED {
+		return "", fmt.Errorf("%w: gsm: version %q", ErrVersionDestroyed, ref.Key)
+	}
+	id := versionID(resp.GetName())
+	if id == "" {
+		return "", fmt.Errorf("gsm: version %q: backend returned an empty version name", ref.Key)
+	}
+	return id, nil
+}
+
+// Put implements secret.Writer. It stores the opaque ciphertext as a new
+// secret version without destroying or modifying any previous version.
+//
+// The secret is created automatically when it does not exist yet (matching
+// the conformance contract for a fresh key). The payload is sent to the
+// backend byte-identical; the SDK takes care of the API's base64 JSON
+// encoding.
+func (a *Adaptor) Put(ctx context.Context, ref secret.Ref, value *secret.Buffer) error {
+	if err := validateRef(ref); err != nil {
+		return err
+	}
+	key, err := SecretID(ref.Key)
+	if err != nil {
+		return err
+	}
+	if value == nil || value.IsDestroyed() {
+		return secret.ErrBufferDestroyed
+	}
+	var payload []byte
+	if err := value.Reveal(func(raw []byte) error {
+		// Copy out of the reveal scope before the network call; never retain
+		// raw after the callback returns.
+		payload = append([]byte(nil), raw...)
+		return nil
+	}); err != nil {
+		return err
+	}
+	defer clear(payload)
+
+	req := &secretmanagerpb.AddSecretVersionRequest{
+		Parent:  a.secretParent(key),
+		Payload: &secretmanagerpb.SecretPayload{Data: payload},
+	}
+	_, err = a.client.AddSecretVersion(ctx, req)
+	if err == nil {
+		return nil
+	}
+	if status.Code(err) != codes.NotFound {
+		return a.wrapError("put", ref, err)
+	}
+
+	// The secret itself does not exist yet: create it, then retry adding the
+	// version. AlreadyExists is tolerated for races with another writer.
+	_, cerr := a.client.CreateSecret(ctx, &secretmanagerpb.CreateSecretRequest{
+		Parent:   a.projectName(),
+		SecretId: key,
+		Secret: &secretmanagerpb.Secret{
+			Replication: &secretmanagerpb.Replication{
+				Replication: &secretmanagerpb.Replication_Automatic_{
+					Automatic: &secretmanagerpb.Replication_Automatic{},
+				},
+			},
+		},
+	})
+	if cerr != nil && status.Code(cerr) != codes.AlreadyExists {
+		return a.wrapError("create", ref, cerr)
+	}
+	if _, err = a.client.AddSecretVersion(ctx, req); err != nil {
+		return a.wrapError("put", ref, err)
+	}
+	return nil
+}
+
+func (a *Adaptor) projectName() string {
+	return "projects/" + a.projectID
+}
+
+func (a *Adaptor) secretParent(key string) string {
+	return a.projectName() + "/secrets/" + key
+}
+
+func (a *Adaptor) versionName(key, version string) string {
+	if version == "" {
+		version = "latest"
+	}
+	return a.secretParent(key) + "/versions/" + version
+}
+
+func (a *Adaptor) wrapError(op string, ref secret.Ref, err error) error {
+	if status.Code(err) == codes.NotFound {
+		return fmt.Errorf("%w: gsm: %s %q: %w", ErrNotFound, op, ref.Key, err)
+	}
+	return fmt.Errorf("gsm: %s %q: %w", op, ref.Key, err)
+}
+
+func validateRef(ref secret.Ref) error {
+	if ref.Key == "" {
+		return fmt.Errorf("%w: empty key", ErrInvalidRef)
+	}
+	if ref.Version != "" && (ref.Version == "." || ref.Version == ".." || strings.ContainsAny(ref.Version, "/\x00\r\n")) {
+		return fmt.Errorf("%w: version %q", ErrInvalidRef, ref.Version)
+	}
+	return nil
+}
+
+// secretIDPrefix marks encoded secret IDs. Plain GSM secret IDs may only
+// contain letters, digits, '-' and '_'; logical keys containing anything else
+// (for example the slash in conformance keys), or starting with this reserved
+// prefix, are stored as prefix + base64url(key) so the mapping is reversible
+// and collision-free.
+const secretIDPrefix = "spa-"
+
+// SecretID maps a logical Ref.Key to the GSM secret ID used in resource names.
+// Keys that are already valid GSM secret IDs (and do not start with "spa-")
+// are used verbatim; all other keys are stored under "spa-" +
+// base64url(no padding). Secret IDs are limited to 255 characters by GSM.
+func SecretID(key string) (string, error) {
+	if key == "" {
+		return "", fmt.Errorf("%w: empty key", ErrInvalidRef)
+	}
+	if isValidSecretID(key) && !strings.HasPrefix(key, secretIDPrefix) {
+		return key, nil
+	}
+	id := secretIDPrefix + base64.RawURLEncoding.EncodeToString([]byte(key))
+	if len(id) > 255 {
+		return "", fmt.Errorf("%w: key too long for a GSM secret id", ErrInvalidRef)
+	}
+	return id, nil
+}
+
+func isValidSecretID(s string) bool {
+	if s == "" || len(s) > 255 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func versionID(name string) string {
+	if i := strings.LastIndexByte(name, '/'); i >= 0 && i+1 < len(name) {
+		return name[i+1:]
+	}
+	return ""
+}

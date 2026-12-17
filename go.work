@@ -1,0 +1,7 @@
+go 1.27.5
+
+use (
+	./module/v1/jwt
+	./vault/v1/google-secret
+	./vault/v1/hashicorp
+)

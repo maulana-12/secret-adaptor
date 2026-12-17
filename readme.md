@@ -1,0 +1,192 @@
+# secret-adaptor
+
+Kumpulan **adaptor pihak ketiga** untuk
+[`secret-plugable-adaptor`](https://github.com/maulana-12/secret-plugable-adaptor).
+Repo ini adalah rumah untuk dua jenis adaptor:
+
+| Peran | Interface upstream | Melihat plaintext? | Lokasi |
+| --- | --- | --- | --- |
+| **Vault adaptor** | `secret.Adaptor` (+ capability opsional) | Tidak — hanya memindahkan ciphertext | `vault/v1/...` |
+| **Module adaptor** | `secret.OpAdaptor` | Ya, hanya di dalam scope `Run` di enclave Hub | `module/v1/...` |
+
+Core, locked-RAM enclave, envelope `spa1`, dan `KeyProvider` tetap milik
+upstream. Repo ini **tidak** menyalin atau mem-fork core; setiap adaptor
+mengimpor API publik upstream sebagai library.
+
+> **Status: implementasi dimulai.** GSM (`vault/v1/google-secret`) core sudah
+> diimplementasikan dan lulus conformance test; adaptor lain masih planned.
+> Lihat [matriks adaptor](#matriks-adaptor).
+
+## Layout
+
+```
+.
+├── readme.md
+├── go.work                      # workspace untuk semua modul adaptor
+├── scripts/check.sh             # build/vet/test semua modul
+├── vault/
+│   └── v1/
+│       ├── google-secret/       # GSM (core implemented; Watcher pending)
+│       ├── hashicorp/           # HashiCorp Vault KV v2 (planned)
+│       └── others/              # bucket: adaptor vault baru
+└── module/
+    └── v1/
+        ├── jwt/                 # op JWT HS256 (planned)
+        └── other/               # bucket: module adaptor baru
+```
+
+Setiap direktori adaptor adalah **modul Go sendiri** (`go.mod`), punya
+`readme.md`, dan didaftarkan di `go.work`. `vault/v1/others/` dan
+`module/v1/other/` adalah bucket; adaptor baru diletakkan langsung di
+dalamnya sebagai satu direktori = satu modul.
+
+## Penamaan dan versi
+
+- `v1` adalah versi major **kontrak adaptor upstream**. Selama kontraknya
+  kompatibel, adaptor baru masuk ke `v1/`. Jika upstream merilis kontrak yang
+  tidak kompatibel, buat `v2/`; jangan mengubah arti `v1/`.
+- Nama direktori mengikuti backend/operasi. Nama registry (`Name()`) adalah
+  kunci yang dipakai `Ref.Adaptor` / `hub.Execute`, jadi harus unik dan bebas
+  `|`, `\r`, `\n`, `\x00`.
+- Module path mengikuti path repo:
+  `github.com/maulana-12/secret-adaptor/vault/v1/google-secret`.
+- `vault/v1/others/` dan `module/v1/other/` adalah **bucket** untuk adaptor
+  baru. Buat satu direktori adaptor langsung di dalamnya (mis.
+  `vault/v1/others/aws-secrets-manager/`)—jangan bertingkat lagi dan jangan
+  menaruh kode atau `go.mod` di root bucket.
+
+## Matriks adaptor
+
+| Path | Registry (`Name()`) | Kontrak wajib | Capability opsional (rencana) | Status |
+| --- | --- | --- | --- | --- |
+| `vault/v1/google-secret` | `gsm` | `Name`, `Get` | `Versioner`, `Writer` (done), `Watcher` Pub/Sub (pending) | implemented (core) |
+| `vault/v1/hashicorp` | `vault` | `Name`, `Get` | `Versioner`, `Writer` | planned |
+| `vault/v1/others/<backend>` | pilih sendiri | `Name`, `Get` | sesuai backend | bucket |
+| `module/v1/jwt` | `jwt-hs256`, `jwt-hs256-verify` | `Name`, `Run` | — | planned |
+| `module/v1/other/<op>` | pilih sendiri | `Name`, `Run` | — | bucket |
+
+Catatan:
+
+- Capability hanya ditambahkan jika backend benar-benar mendukungnya. Adaptor
+  read-only dua method tetap valid.
+- `Rotator` tidak direncanakan untuk GSM maupun Vault KV v2: keduanya tidak
+  menghasilkan nilai baru sendiri; rotasi lewat `Writer` (`hub.Rotate`).
+- `Watcher` Vault tidak direncanakan karena tidak ada push native; Hub memakai
+  polling `Versioner`.
+
+## Rotasi & transition grace period
+
+Rotasi adalah masalah inti repo adaptor ini:
+
+- **Dua lapis rotasi:** rotasi **nilai secret** (versi baru di backend lewat
+  `Writer`/`Rotator`, dideteksi `Watcher`/`Versioner`) dan rotasi **kunci
+  envelope** (`hub.Rewrap`: dual-read → reencrypt → retire dengan
+  `secret.TransitionPolicy` `immediate`|`duration`, default 24 jam).
+- **Grace period:** setelah versi baru dibuat, versi lama harus tetap bisa
+  dibaca lewat `Ref.Version` selama window retensi. Adaptor:
+  - tidak pernah menghapus/men-destroy versi lama saat `Put`/`Rotate`/event;
+  - melayani `Get` per versi; versi hilang → error jelas + payload `nil`
+    (bukan fallback ke latest);
+  - tidak punya cache internal "latest"; `Version` berubah setelah rotasi;
+  - menyimpan ciphertext hasil re-seal `Rewrap` byte-identical.
+- **Retensi backend ≥ grace:** GSM destruction policy/TTL; Vault
+  `max_versions`/`delete_version_after`.
+- **JWT:** rotasi kunci HMAC lewat `Writer`; verifikasi token lama selama
+  grace memakai dual-ref (`Ref` latest lalu `Ref{Version: lama}`).
+
+Detail lengkap ada di knowledge base
+(`.knowledges/features/adaptor-collection/rotation-and-grace.md`).
+
+## Modul Go
+
+Root repo **tidak** punya `go.mod`; `go.work` menyatukan modul-modul di bawah
+ini untuk pengembangan lokal:
+
+| Modul | Import path |
+| --- | --- |
+| GSM | `github.com/maulana-12/secret-adaptor/vault/v1/google-secret` |
+| HashiCorp | `github.com/maulana-12/secret-adaptor/vault/v1/hashicorp` |
+| JWT | `github.com/maulana-12/secret-adaptor/module/v1/jwt` |
+
+Adaptor baru di bucket mendapat module path mengikuti path-nya, mis.
+`github.com/maulana-12/secret-adaptor/vault/v1/others/<backend>`.
+
+Semua modul memakai Go `1.27.5`, sama dengan upstream. Saat mulai
+mengimplementasikan adaptor:
+
+```bash
+cd vault/v1/google-secret
+go get github.com/maulana-12/secret-plugable-adaptor@latest
+go mod tidy
+```
+
+Karena root bukan modul, `go build ./...` dari root memang gagal. Jalankan
+perintah di dalam direktori modul, atau pakai `scripts/check.sh`.
+
+## Kebijakan dependensi dan keamanan
+
+1. **API publik saja.** Adaptor hanya mengimpor package publik upstream
+   (`secret`, `adaptortest`). Jangan mengimpor `internal/...` dan jangan
+   menyalin kode core.
+2. **SDK di modul adaptor.** SDK backend (Google Cloud, Vault) hanya boleh
+   hidup di `go.mod` adaptor masing-masing. Core tetap stdlib-only.
+3. **Payload opaque.** Vault adaptor tidak boleh mem-parse, mendekripsi,
+   mendekompresi, atau mengubah byte `Get`/`Put`. Envelope `spa1` adalah
+   monopoli Hub.
+4. **Plaintext hanya di `OpAdaptor.Run`.** Akses lewat `plain.Reveal`; jangan
+   `string(raw)`, `append` salinan, `json.Marshal(raw)`, atau `%s` pada raw.
+   Kembalikan hasil jadi, dan fail-closed (`secret.ErrBufferDestroyed`) bila
+   buffer nil/destroyed.
+5. **Kunci envelope bukan urusan adaptor.** `KeyProvider` dipegang integrator;
+   adaptor tidak membaca env untuk kunci envelope. Kredensial backend boleh
+   memakai credential chain SDK (ADC/token Vault), tetapi harus bisa
+   di-inject untuk test.
+6. **Hormati `ctx`, aman konkuren, event metadata-only.** `Watch.stop` harus
+   idempoten; channel tidak boleh membawa nilai secret.
+7. **Versioning & grace.** Jangan hapus versi lama; layani `Ref.Version`
+   eksplisit selama versi ada; versi hilang → error + payload nil; tanpa cache
+   internal "latest"; retensi backend ≥ grace window.
+
+## Menambah adaptor baru
+
+1. Buat direktori baru langsung di bucket yang sesuai:
+   - vault: `vault/v1/others/<backend>/`
+   - module: `module/v1/other/<op>/`
+2. Buat `go.mod` dengan module path mengikuti path repo (mis.
+   `github.com/maulana-12/secret-adaptor/vault/v1/others/<backend>`), lalu
+   tentukan nama package dan nama registry.
+3. Implementasikan kontrak wajib, lalu tambahkan capability opsional hanya
+   jika backend mendukung.
+4. Tambahkan test conformance:
+
+   ```go
+   func TestConformance(t *testing.T) {
+       adaptortest.Conformance(t, New(/* config test */))
+   }
+
+   func TestConformanceOp(t *testing.T) {
+       adaptortest.ConformanceOp(t, SignOp{}, []byte("sample-secret-material"))
+   }
+   ```
+
+5. `go get` upstream, `go mod tidy`, lalu `go test -race ./...`.
+6. Tulis `readme.md` adaptor (registry, config, pemetaan ref, capability,
+   test plan), daftarkan modul di `go.work`, dan tambahkan baris di matriks
+   root.
+
+## Menjalankan pemeriksaan
+
+```bash
+./scripts/check.sh          # semua modul: build, vet, test -race
+cd module/v1/jwt && go test -race ./...
+```
+
+`scripts/check.sh` melewati `vet`/`test` untuk modul yang belum punya file Go,
+jadi repo ini tetap hijau selama tahap struktur.
+
+## Referensi
+
+- [README upstream](https://github.com/maulana-12/secret-plugable-adaptor)
+- [Panduan custom adaptor](https://github.com/maulana-12/secret-plugable-adaptor/blob/main/docs/custom-adaptor.md)
+- `adaptortest.Conformance` / `adaptortest.ConformanceOp`
+- [Knowledge base desain upstream](https://github.com/maulana-12/secret-plugable-adaptor/tree/main/.knowledges)

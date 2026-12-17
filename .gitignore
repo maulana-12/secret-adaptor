@@ -1,0 +1,7 @@
+.knowledges/
+knl-config.json
+
+# Go
+*.test
+*.out
+coverage.*
