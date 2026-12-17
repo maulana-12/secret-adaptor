@@ -13,10 +13,12 @@ Core, locked-RAM enclave, envelope `spa1`, dan `KeyProvider` tetap milik
 upstream. Repo ini **tidak** menyalin atau mem-fork core; setiap adaptor
 mengimpor API publik upstream sebagai library.
 
-> **Status: implementasi berjalan.** GSM (`vault/v1/google-secret`) sudah
-> lengkap (`Name`, `Get`, `Version`, `Put`, `Watch` Pub/Sub + integration
-> test) dan JWT HS256 (`module/v1/jwt`) sudah lengkap (sign + verify);
-> adaptor lain masih planned. Lihat [matriks adaptor](#matriks-adaptor).
+> **Status: adaptor inti lengkap.** GSM (`vault/v1/google-secret`) dengan
+> `Get`/`Put`/`Version`/`Watch`, HashiCorp Vault KV v2 (`vault/v1/hashicorp`)
+> dengan `Get`/`Put`/`Version`, dan JWT HS256 (`module/v1/jwt`) dengan
+> sign + verify semuanya implemented dan lulus conformance. Bucket
+> `others`/`other` siap untuk adaptor berikutnya. Lihat
+> [matriks adaptor](#matriks-adaptor).
 
 ## Layout
 
@@ -28,7 +30,7 @@ mengimpor API publik upstream sebagai library.
 ├── vault/
 │   └── v1/
 │       ├── google-secret/       # GSM (implemented: Get/Put/Version/Watch)
-│       ├── hashicorp/           # HashiCorp Vault KV v2 (planned)
+│       ├── hashicorp/           # HashiCorp Vault KV v2 (implemented)
 │       └── others/              # bucket: adaptor vault baru
 └── module/
     └── v1/
@@ -58,10 +60,10 @@ dalamnya sebagai satu direktori = satu modul.
 
 ## Matriks adaptor
 
-| Path | Registry (`Name()`) | Kontrak wajib | Capability opsional (rencana) | Status |
+| Path | Registry (`Name()`) | Kontrak wajib | Capability opsional | Status |
 | --- | --- | --- | --- | --- |
 | `vault/v1/google-secret` | `gsm` | `Name`, `Get` | `Versioner`, `Writer`, `Watcher` (Pub/Sub) | implemented |
-| `vault/v1/hashicorp` | `vault` | `Name`, `Get` | `Versioner`, `Writer` | planned |
+| `vault/v1/hashicorp` | `vault` | `Name`, `Get` | `Versioner`, `Writer` | implemented |
 | `vault/v1/others/<backend>` | pilih sendiri | `Name`, `Get` | sesuai backend | bucket |
 | `module/v1/jwt` | `jwt-hs256`, `jwt-hs256-verify` | `Name`, `Run` | — | implemented |
 | `module/v1/other/<op>` | pilih sendiri | `Name`, `Run` | — | bucket |

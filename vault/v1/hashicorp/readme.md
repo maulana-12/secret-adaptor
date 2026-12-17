@@ -1,6 +1,7 @@
 # vault/v1/hashicorp — HashiCorp Vault (KV v2)
 
-Status: **planned** (belum ada implementasi).
+Status: **implemented** — `Name`, `Get`, `Version`, `Put` lulus conformance,
+roundtrip biner, versi/grace, fail-closed, dan test konfigurasi.
 
 Adaptor vault untuk [HashiCorp Vault](https://developer.hashicorp.com/vault)
 dengan secret engine **KV v2**. Registry name: `vault`.
@@ -9,45 +10,23 @@ dengan secret engine **KV v2**. Registry name: `vault`.
 
 | Method | Status | Perilaku |
 | --- | --- | --- |
-| `Name()` | wajib | `vault` |
-| `Get(ctx, ref)` | wajib | baca KV v2; payload envelope dikembalikan apa adanya |
-| `Version(ctx, ref)` | planned | `data.current_version` dari endpoint metadata |
-| `Put(ctx, ref, buf)` | planned | tulis versi baru; ciphertext dikirim apa adanya |
+| `Name()` | implemented | `vault` |
+| `Get(ctx, ref)` | implemented | baca KV v2; payload envelope dikembalikan apa adanya |
+| `Version(ctx, ref)` | implemented | `data.current_version` dari endpoint metadata |
+| `Put(ctx, ref, buf)` | implemented | tulis versi baru; ciphertext dikirim apa adanya |
 | `Watch` | tidak | Vault tidak punya push native; Hub memakai polling `Versioner` |
 | `Rotate` | tidak | KV v2 tidak menghasilkan nilai baru sendiri |
 
-## Pemetaan
+Error sentinel yang diekspor:
 
-- `ref.Key` → path di mount, mis. `service/jwt-key`.
-- `ref.Version` → nomor versi KV v2; kosong berarti versi terbaru.
-- Payload disimpan di field `value` sebagai **base64** agar byte envelope
-  (yang bisa biner) roundtrip byte-identical:
+- `ErrNotFound` — secret atau versi yang diminta tidak ada/terhapus/expired;
+  payload selalu `nil` (tidak fallback ke latest).
+- `ErrInvalidRef` — key/version/mount tidak valid.
+- `ErrInvalidPayload` — field `value` hilang/bukan string/bukan base64 valid,
+  atau metadata tidak punya `current_version` yang valid.
+- `secret.ErrBufferDestroyed` — buffer `Put` nil atau sudah dihancurkan.
 
-  ```json
-  { "data": { "value": "c3BhMXwxfC4uLg==" } }
-  ```
-
-- `Get` membaca `data.data.value`, decode base64, kembalikan byte apa adanya.
-- `Put` menulis `POST /v1/<mount>/data/<key>` dan memakai `data.version`
-  dari respons sebagai versi baru.
-- `Version` membaca `GET /v1/<mount>/metadata/<key>` → `data.current_version`.
-
-## Rotasi & grace period
-
-- Rotasi nilai: `hub.Rotate` → `Writer.Put` menulis versi baru; `Versioner`
-  melaporkan `current_version` untuk polling. Tidak ada `Watcher` (tidak ada
-  push native) maupun `Rotator` (KV v2 tidak self-rotate).
-- Grace: `Get` dengan `?version=<lama>` harus tetap berhasil selama versi ada;
-  versi yang sudah dihapus/kedaluwarsa → error jelas + payload `nil`
-  (jangan fallback ke latest).
-- Adaptor **tidak pernah** menghapus versi. Retensi diatur di metadata secret:
-  `max_versions` (default 10) dan `delete_version_after` harus ≥ grace window
-  (atau `delete_version_after` tidak diset), agar versi lama tidak hilang
-  sebelum rollout selesai.
-- Ciphertext hasil re-seal `hub.Rewrap` disimpan byte-identical sebagai versi
-  baru di field `value` (base64).
-
-## Konfigurasi (rencana)
+## Konfigurasi
 
 ```go
 type Config struct {
@@ -57,24 +36,81 @@ type Config struct {
     Mount      string // default "secret"
     HTTPClient *http.Client
 }
+
+func New(cfg Config) (*Adaptor, error)
 ```
 
-Token/namespace di-inject lewat config, bukan dibaca diam-diam dari env.
-Dukungan `TokenSource` bisa ditambahkan untuk auth yang berputar.
+- `Address` wajib. `Token` dan `Namespace` di-set eksplisit dari config,
+  **bukan** dibaca diam-diam dari `VAULT_TOKEN`/`VAULT_NAMESPACE`; env
+  tersebut di-override (termasuk namespace dikosongkan bila config kosong).
+- `HTTPClient` opsional untuk TLS/proxy kustom atau test (`httptest`).
+- `Mount` boleh berisi slash (mis. `team/kv`); leading/trailing slash
+  dinormalisasi. Mount kosong memakai `secret`.
+
+## Pemetaan
+
+- `ref.Key` → path di mount, mis. `service/jwt-key`. Setiap segmen di-escape
+  dengan `url.PathEscape` sambil mempertahankan `/`; key kosong, leading/
+  trailing `/`, segmen kosong/`.`/`..`, atau karakter kontrol ditolak dengan
+  `ErrInvalidRef`.
+- `ref.Version` → nomor versi KV v2 positif dalam desimal kanonik (mis. `1`,
+  bukan `01`); kosong berarti versi terbaru. Versi invalid → `ErrInvalidRef`.
+- Payload disimpan di field `value` sebagai **base64 standar** (dengan
+  padding) agar byte envelope (yang bisa biner) roundtrip byte-identical:
+
+  ```json
+  { "data": { "value": "c3BhMXwxfC4uLg==" } }
+  ```
+
+- `Get` membaca `data.data.value`, decode base64, kembalikan byte apa adanya
+  (termasuk payload kosong non-nil). `Ref.Version` eksplisit dikirim sebagai
+  query `?version=<v>`.
+- `Put` menulis `POST /v1/<mount>/data/<key>` dengan body `{"data":{"value":
+  <base64>}}`; byte dibaca lewat `Buffer.Reveal` lalu disalin keluar scope.
+  Semua versi lama dibiarkan utuh.
+- `Version` membaca `GET /v1/<mount>/metadata/<key>` →
+  `data.current_version` sebagai string desimal; selalu melaporkan versi
+  terkini backend (mengabaikan `ref.Version`).
+
+## Rotasi & grace period
+
+- Rotasi nilai: `hub.Rotate` → `Writer.Put` menulis versi baru; `Versioner`
+  melaporkan `current_version` untuk polling. Tidak ada `Watcher` (tidak ada
+  push native) maupun `Rotator` (KV v2 tidak self-rotate).
+- Grace: `Get` dengan `?version=<lama>` tetap berhasil selama versi ada;
+  versi yang sudah dihapus/destroyed/kedaluwarsa → `ErrNotFound` + payload
+  `nil` (tidak fallback ke latest).
+- Adaptor **tidak pernah** memanggil endpoint delete/destroy. Retensi diatur
+  di metadata secret: `max_versions` (default 10) dan `delete_version_after`
+  harus ≥ grace window (atau `delete_version_after` tidak diset), agar versi
+  lama tidak hilang sebelum rollout selesai.
+- Ciphertext hasil re-seal `hub.Rewrap` disimpan byte-identical sebagai versi
+  baru di field `value` (base64).
 
 ## Test
 
-- `adaptortest.Conformance(t, adaptor)` dengan server KV v2 palsu (`httptest`).
-- Unit test pemetaan path, base64, versi, dan error 404.
-- Integration test (build tag `integration`) hanya jika `VAULT_ADDR` dan
-  `VAULT_TOKEN` tersedia.
-- Rotasi & grace: baca `?version=<lama>` setelah `Put` versi baru, `Version` =
-  `current_version`, versi terhapus → error + payload nil, `Put` tidak
-  menghapus versi, ciphertext re-seal roundtrip byte-identical.
+- `adaptortest.Conformance(t, adaptor)` dengan fake server KV v2 (`httptest`)
+  yang meniru `/v1/<mount>/data/<key>` dan `/v1/<mount>/metadata/<key>`.
+- Unit test pemetaan path/mount/versi, base64 biner, payload kosong, error 404,
+  payload tersimpan invalid, ref invalid tanpa memanggil backend, isolasi
+  env/token/namespace, custom HTTP client, buffer destroyed, ctx cancel, dan
+  akses konkuren (`-race`).
+- Rotasi & grace: `Get ?version=<lama>` setelah `Put` versi baru, `Version` =
+  `current_version` berubah, `Put` tidak pernah memanggil delete, tiga versi
+  tetap ada, versi terhapus/destroyed/missing → `ErrNotFound` + payload nil,
+  ciphertext re-seal roundtrip byte-identical.
+- Integration test (`//go:build integration`) membutuhkan `VAULT_ADDR` dan
+  `VAULT_TOKEN` (`VAULT_NAMESPACE`, `VAULT_MOUNT` opsional); skip bila env
+  tidak ada:
 
-## TODO
+  ```bash
+  VAULT_ADDR=http://127.0.0.1:8200 VAULT_TOKEN=root \
+    go test -tags integration -run TestIntegrationVaultKVv2 ./...
+  ```
 
-- [ ] `go.mod` + `go get` SDK
-- [ ] implementasi `Name`/`Get`
-- [ ] `Versioner` + `Writer`
-- [ ] conformance test + test rotasi/grace
+## Status TODO
+
+- [x] `go.mod` + SDK `github.com/hashicorp/vault/api`
+- [x] implementasi `Name`/`Get`
+- [x] `Versioner` + `Writer`
+- [x] conformance test + test rotasi/grace + fail-closed
