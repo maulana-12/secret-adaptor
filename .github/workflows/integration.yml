@@ -1,0 +1,65 @@
+name: Integration
+
+on:
+  schedule:
+    # Weekly optional backend integration checks.
+    - cron: '0 3 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gsm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.5'
+          cache: false
+
+      - name: Run GSM integration test
+        env:
+          GOOGLE_CLOUD_PROJECT: ${{ secrets.GOOGLE_CLOUD_PROJECT }}
+          GOOGLE_APPLICATION_CREDENTIALS_JSON: ${{ secrets.GOOGLE_APPLICATION_CREDENTIALS_JSON }}
+        run: |
+          if [ -z "$GOOGLE_CLOUD_PROJECT" ] || [ -z "$GOOGLE_APPLICATION_CREDENTIALS_JSON" ]; then
+            echo "::notice::GSM integration skipped: GOOGLE_CLOUD_PROJECT or GOOGLE_APPLICATION_CREDENTIALS_JSON secret is not configured"
+            exit 0
+          fi
+          umask 077
+          creds="$RUNNER_TEMP/gcp-sa.json"
+          printf '%s' "$GOOGLE_APPLICATION_CREDENTIALS_JSON" > "$creds"
+          export GOOGLE_APPLICATION_CREDENTIALS="$creds"
+          cd vault/v1/google-secret
+          go test -tags integration -run TestIntegrationGSM -v ./...
+
+  vault:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.5'
+          cache: false
+
+      - name: Run Vault KV v2 integration test
+        env:
+          VAULT_ADDR: ${{ secrets.VAULT_ADDR }}
+          VAULT_TOKEN: ${{ secrets.VAULT_TOKEN }}
+          VAULT_NAMESPACE: ${{ secrets.VAULT_NAMESPACE }}
+          VAULT_MOUNT: ${{ secrets.VAULT_MOUNT }}
+        run: |
+          if [ -z "$VAULT_ADDR" ] || [ -z "$VAULT_TOKEN" ]; then
+            echo "::notice::Vault integration skipped: VAULT_ADDR or VAULT_TOKEN secret is not configured"
+            exit 0
+          fi
+          cd vault/v1/hashicorp
+          go test -tags integration -run TestIntegrationVaultKVv2 -v ./...

@@ -13,10 +13,12 @@ Core, locked-RAM enclave, envelope `spa1`, dan `KeyProvider` tetap milik
 upstream. Repo ini **tidak** menyalin atau mem-fork core; setiap adaptor
 mengimpor API publik upstream sebagai library.
 
-> **Status: adaptor inti lengkap.** GSM (`vault/v1/google-secret`) dengan
-> `Get`/`Put`/`Version`/`Watch`, HashiCorp Vault KV v2 (`vault/v1/hashicorp`)
-> dengan `Get`/`Put`/`Version`, dan JWT HS256 (`module/v1/jwt`) dengan
-> sign + verify semuanya implemented dan lulus conformance. Bucket
+> **Status: adaptor inti lengkap (v0.1.0).** GSM (`vault/v1/google-secret`)
+> dengan `Get`/`Put`/`Version`/`Watch`, HashiCorp Vault KV v2
+> (`vault/v1/hashicorp`) dengan `Get`/`Put`/`Version`, dan JWT HS256
+> (`module/v1/jwt`) dengan sign + verify semuanya implemented dan lulus
+> conformance. Uji end-to-end dengan Hub upstream (`e2e/`) lulus, audit
+> keamanan selesai, dan setiap modul adaptor punya tag rilis. Bucket
 > `others`/`other` siap untuk adaptor berikutnya. Lihat
 > [matriks adaptor](#matriks-adaptor).
 
@@ -27,6 +29,10 @@ mengimpor API publik upstream sebagai library.
 ├── readme.md
 ├── go.work                      # workspace untuk semua modul adaptor
 ├── scripts/check.sh             # build/vet/test semua modul
+├── .github/workflows/
+│   ├── ci.yml                   # check semua modul tanpa kredensial
+│   └── integration.yml          # integration test opsional (terjadwal/manual)
+├── e2e/                         # uji end-to-end dengan Hub upstream (test-only)
 ├── vault/
 │   └── v1/
 │       ├── google-secret/       # GSM (implemented: Get/Put/Version/Watch)
@@ -76,6 +82,9 @@ Catatan:
   menghasilkan nilai baru sendiri; rotasi lewat `Writer` (`hub.Rotate`).
 - `Watcher` Vault tidak direncanakan karena tidak ada push native; Hub memakai
   polling `Versioner`.
+- Integrasi Hub upstream (Rotate/Relay/Rewrap + JWT) diuji end-to-end di
+  modul `e2e/` memakai adaptor HashiCorp nyata dengan fake server KV v2 serta
+  module adaptor JWT.
 
 ## Rotasi & transition grace period
 
@@ -110,6 +119,11 @@ ini untuk pengembangan lokal:
 | GSM | `github.com/maulana-12/secret-adaptor/vault/v1/google-secret` |
 | HashiCorp | `github.com/maulana-12/secret-adaptor/vault/v1/hashicorp` |
 | JWT | `github.com/maulana-12/secret-adaptor/module/v1/jwt` |
+| E2E (test-only) | `github.com/maulana-12/secret-adaptor/e2e` |
+
+Rilis per modul memakai tag berprefiks path (mis.
+`vault/v1/google-secret/v0.1.0`, `vault/v1/hashicorp/v0.1.0`,
+`module/v1/jwt/v0.1.0`). Modul `e2e` test-only tidak dirilis sebagai library.
 
 Adaptor baru di bucket mendapat module path mengikuti path-nya, mis.
 `github.com/maulana-12/secret-adaptor/vault/v1/others/<backend>`.
@@ -150,6 +164,13 @@ perintah di dalam direktori modul, atau pakai `scripts/check.sh`.
    eksplisit selama versi ada; versi hilang → error + payload nil; tanpa cache
    internal "latest"; retensi backend ≥ grace window.
 
+Audit keamanan A5 memastikan kode produksi di ketiga modul adaptor tidak
+mengandung `string(raw)` untuk plaintext, salinan heap plaintext, log nilai
+secret, kredensial produksi hard-coded, atau import `internal/...` upstream.
+`Put` hanya menyalin ciphertext opaque keluar `Reveal` lalu membersihkannya;
+`jwt` hanya mengakses kunci di dalam `Reveal` dan men-decode segmen token
+langsung dari byte tanpa konversi ke string.
+
 ## Menambah adaptor baru
 
 1. Buat direktori baru langsung di bucket yang sesuai:
@@ -185,7 +206,16 @@ cd module/v1/jwt && go test -race ./...
 ```
 
 `scripts/check.sh` melewati `vet`/`test` untuk modul yang belum punya file Go,
-jadi repo ini tetap hijau selama tahap struktur.
+jadi repo ini tetap hijau selama tahap struktur. Skrip ini juga menjalankan
+uji end-to-end `e2e/` dengan Hub upstream.
+
+Integration test backend asli berada di balik build tag `integration` dan
+tidak berjalan di CI default. Workflow
+`.github/workflows/integration.yml` menjalankannya secara terjadwal mingguan
+atau manual bila secret `GOOGLE_CLOUD_PROJECT` +
+`GOOGLE_APPLICATION_CREDENTIALS_JSON` (GSM) dan `VAULT_ADDR` + `VAULT_TOKEN`
+(Vault; opsional `VAULT_NAMESPACE`, `VAULT_MOUNT`) tersedia; bila tidak,
+step terkait dilewati.
 
 ## Referensi
 

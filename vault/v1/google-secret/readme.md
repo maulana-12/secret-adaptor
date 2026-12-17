@@ -114,6 +114,8 @@ func SecretID(key string) (string, error)
   butuh `GOOGLE_CLOUD_PROJECT` + ADC, skip bila env tidak ada, dan tidak jalan
   di CI default. Jalankan:
   `GOOGLE_CLOUD_PROJECT=my-project go test -tags integration -run TestIntegrationGSM ./...`
+- Workflow CI `.github/workflows/integration.yml` menjalankan integration test
+  ini secara terjadwal/manual bila secret tersedia.
 
 ## Status TODO
 

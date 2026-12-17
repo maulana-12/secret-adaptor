@@ -108,6 +108,9 @@ func New(cfg Config) (*Adaptor, error)
     go test -tags integration -run TestIntegrationVaultKVv2 ./...
   ```
 
+- Uji end-to-end Hub upstream (`e2e/`) memakai adaptor ini bersama fake server
+  KV v2 untuk `Rotate`/`Relay`/`Rewrap` + grace period.
+
 ## Status TODO
 
 - [x] `go.mod` + SDK `github.com/hashicorp/vault/api`

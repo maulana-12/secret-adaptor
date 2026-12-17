@@ -90,16 +90,16 @@ func (op VerifyOp) Run(ctx context.Context, plain *secret.Buffer, in []byte) ([]
 	if !ok {
 		return invalidResult("malformed token"), nil
 	}
-	headerJSON, err := base64.RawURLEncoding.DecodeString(string(headerSeg))
-	if err != nil {
+	headerJSON, ok := decodeSegment(headerSeg)
+	if !ok {
 		return invalidResult("malformed token"), nil
 	}
-	payload, err := base64.RawURLEncoding.DecodeString(string(payloadSeg))
-	if err != nil {
+	payload, ok := decodeSegment(payloadSeg)
+	if !ok {
 		return invalidResult("malformed token"), nil
 	}
-	providedSignature, err := base64.RawURLEncoding.DecodeString(string(signatureSeg))
-	if err != nil || len(providedSignature) != sha256.Size {
+	providedSignature, ok := decodeSegment(signatureSeg)
+	if !ok || len(providedSignature) != sha256.Size {
 		return invalidResult("malformed token"), nil
 	}
 
@@ -197,6 +197,17 @@ func splitToken(token []byte) (header, payload, signature []byte, ok bool) {
 		return nil, nil, nil, false
 	}
 	return token[:first], rest[:second], rest[second+1:], true
+}
+
+// decodeSegment decodes an unpadded base64url JWT segment without converting
+// the token bytes to a string.
+func decodeSegment(segment []byte) ([]byte, bool) {
+	decoded := make([]byte, base64.RawURLEncoding.DecodedLen(len(segment)))
+	n, err := base64.RawURLEncoding.Decode(decoded, segment)
+	if err != nil {
+		return nil, false
+	}
+	return decoded[:n], true
 }
 
 func invalidResult(reason string) []byte {

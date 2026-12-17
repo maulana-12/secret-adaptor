@@ -56,6 +56,8 @@ Aturan:
 - Grace: token dari kunci versi lama gagal dengan kunci baru lalu
   terverifikasi lewat `Ref{Version: lama}`; token baru terverifikasi dengan
   latest. Ini pola dual-ref di caller.
+- Uji end-to-end dengan Hub upstream di `e2e/` mencakup `Rotate` → event →
+  grace dual-ref → `Rewrap` dengan `TransitionPolicy` duration.
 
 ## Status TODO
 
