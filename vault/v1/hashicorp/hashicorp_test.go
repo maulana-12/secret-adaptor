@@ -93,7 +93,7 @@ func (f *fakeVault) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	rest := strings.TrimPrefix(r.URL.Path, "/v1/")
 	mount, kind, key := "", "", ""
-	for _, candidate := range []string{"data", "metadata"} {
+	for _, candidate := range []string{"data", "metadata", "delete"} {
 		marker := "/" + candidate + "/"
 		if idx := strings.Index(rest, marker); idx >= 0 {
 			mount = rest[:idx]
@@ -121,9 +121,55 @@ func (f *fakeVault) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		f.handleData(w, r, mount, key)
 	case "metadata":
 		f.handleMetadata(w, r, mount, key)
+	case "delete":
+		f.handleDelete(w, r, mount, key)
 	default:
 		writeVaultError(w, http.StatusNotFound, "unsupported path")
 	}
+}
+
+// handleDelete implements the KV v2 soft-delete endpoint: POST
+// /v1/<mount>/delete/<key> with {"versions": ["1", ...]}. Deleted versions
+// keep their metadata (deletion_time set) but stop serving data.
+func (f *fakeVault) handleDelete(w http.ResponseWriter, r *http.Request, mount, key string) {
+	if r.Method != http.MethodPost && r.Method != http.MethodPut {
+		writeVaultError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var body struct {
+		Versions []string `json:"versions"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeVaultError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	if len(body.Versions) == 0 {
+		writeVaultError(w, http.StatusBadRequest, "missing versions")
+		return
+	}
+
+	f.mu.Lock()
+	sec := f.mounts[mount][key]
+	if sec == nil {
+		f.mu.Unlock()
+		writeVaultError(w, http.StatusNotFound, "secret not found")
+		return
+	}
+	for _, raw := range body.Versions {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n <= 0 || sec.versions[n] == nil {
+			f.mu.Unlock()
+			writeVaultError(w, http.StatusNotFound, "secret version not found")
+			return
+		}
+	}
+	for _, raw := range body.Versions {
+		n, _ := strconv.Atoi(raw)
+		sec.versions[n].deleted = true
+	}
+	f.mu.Unlock()
+
+	writeJSON(w, http.StatusOK, map[string]interface{}{})
 }
 
 func (f *fakeVault) handleData(w http.ResponseWriter, r *http.Request, mount, key string) {
@@ -355,6 +401,94 @@ func putPayload(t *testing.T, a *Adaptor, ref secret.Ref, payload []byte) {
 	defer func() { _ = buf.Destroy() }()
 	if err := a.Put(context.Background(), ref, buf); err != nil {
 		t.Fatalf("Put(%q, version=%q): %v", ref.Key, ref.Version, err)
+	}
+}
+
+func TestPrunerListAndDelete(t *testing.T) {
+	f, srv := newFakeVault(t)
+	a := newAdaptor(t, srv)
+	ctx := context.Background()
+	ref := secret.Ref{Adaptor: a.Name(), Key: "db/password"}
+
+	putPayload(t, a, ref, []byte("one"))
+	putPayload(t, a, ref, []byte("two"))
+	putPayload(t, a, ref, []byte("three"))
+
+	versions, err := a.ListVersions(ctx, ref)
+	if err != nil {
+		t.Fatalf("ListVersions: %v", err)
+	}
+	if len(versions) != 3 || versions[0].ID != "1" || versions[1].ID != "2" || versions[2].ID != "3" {
+		t.Fatalf("ListVersions = %v, want [1 2 3]", versions)
+	}
+	for _, info := range versions {
+		if info.CreatedAt.IsZero() {
+			t.Fatalf("ListVersions version %q has no creation time", info.ID)
+		}
+	}
+
+	if err := a.DeleteVersion(ctx, ref, "1"); err != nil {
+		t.Fatalf("DeleteVersion(1): %v", err)
+	}
+	after, err := a.ListVersions(ctx, ref)
+	if err != nil {
+		t.Fatalf("ListVersions after delete: %v", err)
+	}
+	if len(after) != 2 || after[0].ID != "2" || after[1].ID != "3" {
+		t.Fatalf("ListVersions after delete = %v, want [2 3]", after)
+	}
+
+	// A pinned read of the soft-deleted version fails closed.
+	blob, err := a.Get(ctx, secret.Ref{Adaptor: a.Name(), Key: ref.Key, Version: "1"})
+	if err == nil {
+		t.Fatal("Get of a deleted version must fail")
+	}
+	if blob != nil {
+		t.Fatal("Get of a deleted version must not return a payload")
+	}
+	if !errors.Is(err, ErrNotFound) {
+		t.Fatalf("Get of a deleted version err = %v, want ErrNotFound", err)
+	}
+
+	// Unknown versions and invalid ids fail without side effects.
+	if err := a.DeleteVersion(ctx, ref, "99"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("DeleteVersion(99) err = %v, want ErrNotFound", err)
+	}
+	if err := a.DeleteVersion(ctx, ref, "0x1"); !errors.Is(err, ErrInvalidRef) {
+		t.Fatalf("DeleteVersion(0x1) err = %v, want ErrInvalidRef", err)
+	}
+	absent := secret.Ref{Adaptor: a.Name(), Key: "definitely-absent"}
+	if got, err := a.ListVersions(ctx, absent); err == nil {
+		t.Fatal("ListVersions on an absent key must fail")
+	} else if got != nil {
+		t.Fatal("ListVersions on an absent key must return a nil slice")
+	}
+
+	// Destroyed versions are omitted from the listing as well.
+	f.setVersionState("secret", ref.Key, 2, false, true)
+	destroyed, err := a.ListVersions(ctx, ref)
+	if err != nil {
+		t.Fatalf("ListVersions after destroy: %v", err)
+	}
+	if len(destroyed) != 1 || destroyed[0].ID != "3" {
+		t.Fatalf("ListVersions after destroy = %v, want [3]", destroyed)
+	}
+}
+
+func TestRetentionPolicyConfig(t *testing.T) {
+	_, srv := newFakeVault(t)
+	a, err := New(Config{
+		Address:         srv.URL,
+		Token:           "test-token",
+		HTTPClient:      srv.Client(),
+		RetentionPolicy: secret.RetentionPolicy{KeepVersions: 3, MaxAge: 48 * time.Hour},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	got := a.RetentionPolicy()
+	if got.KeepVersions != 3 || got.MaxAge != 48*time.Hour {
+		t.Fatalf("RetentionPolicy = %+v, want keep=3 maxAge=48h", got)
 	}
 }
 

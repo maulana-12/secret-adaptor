@@ -11,7 +11,10 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"sort"
+	"strconv"
 	"strings"
+	"time"
 
 	pubsub "cloud.google.com/go/pubsub/v2"
 	secretmanager "cloud.google.com/go/secretmanager/apiv1"
@@ -58,6 +61,16 @@ type Config struct {
 	// using Application Default Credentials. The adaptor closes a client it
 	// created itself.
 	Client Client
+	// Retention optionally overrides the Secret Manager subset used by the
+	// Pruner capability (ListVersions/DeleteVersion). When nil, an injected
+	// Client that also implements VersionRetention is used, and a client
+	// created by New is wrapped with NewSDKRetention automatically.
+	Retention VersionRetention
+	// RetentionPolicy declares this module adaptor's Hub-enforced version
+	// retention policy (KeepVersions count and/or MaxAge TTL). Zero disables
+	// Hub pruning (fail-safe); the Hub evaluates and deletes through the
+	// Pruner primitives, never via GSM lifecycle/date fields.
+	RetentionPolicy secret.RetentionPolicy
 	// Subscription enables the optional Pub/Sub Watcher capability. It may be
 	// a short subscription ID (resolved in ProjectID) or a full resource name
 	// "projects/<project>/subscriptions/<id>". When empty, Watch returns an
@@ -74,17 +87,28 @@ type Config struct {
 	OnWatchError func(error)
 }
 
+// VersionRetention is the Secret Manager subset used by the Pruner
+// capability: listing version resources of a secret (pagination and
+// DESTROYED-version filtering are owned by the implementation) and
+// destroying one version resource.
+type VersionRetention interface {
+	ListVersions(ctx context.Context, parent string) ([]*secretmanagerpb.SecretVersion, error)
+	DestroyVersion(ctx context.Context, name string) error
+}
+
 // Adaptor is a secret backend adaptor for Google Secret Manager.
-// It implements secret.Adaptor, secret.Writer, secret.Versioner, and
-// secret.Watcher.
+// It implements secret.Adaptor, secret.Writer, secret.Versioner,
+// secret.Watcher, and secret.Pruner.
 type Adaptor struct {
-	projectID    string
-	client       Client
-	receiver     NotificationReceiver
-	subscription string
-	onWatchError func(error)
-	watch        *watchState
-	closers      []func() error
+	projectID       string
+	client          Client
+	retention       VersionRetention
+	retentionPolicy secret.RetentionPolicy
+	receiver        NotificationReceiver
+	subscription    string
+	onWatchError    func(error)
+	watch           *watchState
+	closers         []func() error
 }
 
 // New constructs a GSM adaptor. If cfg.Client is nil it creates a client with
@@ -98,19 +122,27 @@ func New(ctx context.Context, cfg Config) (*Adaptor, error) {
 		return nil, fmt.Errorf("%w: invalid project id %q", ErrInvalidRef, cfg.ProjectID)
 	}
 	a := &Adaptor{
-		projectID:    cfg.ProjectID,
-		onWatchError: cfg.OnWatchError,
-		watch:        newWatchState(),
+		projectID:       cfg.ProjectID,
+		retentionPolicy: cfg.RetentionPolicy,
+		onWatchError:    cfg.OnWatchError,
+		watch:           newWatchState(),
 	}
 	if cfg.Client != nil {
 		a.client = cfg.Client
+		if rc, ok := cfg.Client.(VersionRetention); ok {
+			a.retention = rc
+		}
 	} else {
 		client, err := secretmanager.NewClient(ctx)
 		if err != nil {
 			return nil, fmt.Errorf("gsm: create client: %w", err)
 		}
 		a.client = client
+		a.retention = NewSDKRetention(client)
 		a.closers = append(a.closers, client.Close)
+	}
+	if cfg.Retention != nil {
+		a.retention = cfg.Retention
 	}
 	if cfg.Subscription != "" {
 		subProject, subID, err := parseSubscription(cfg.Subscription, cfg.ProjectID)
@@ -268,6 +300,92 @@ func (a *Adaptor) Put(ctx context.Context, ref secret.Ref, value *secret.Buffer)
 	}
 	if _, err = a.client.AddSecretVersion(ctx, req); err != nil {
 		return a.wrapError("put", ref, err)
+	}
+	return nil
+}
+
+// RetentionPolicy implements secret.Pruner, returning the policy this module
+// adaptor declares for Hub-enforced version retention.
+func (a *Adaptor) RetentionPolicy() secret.RetentionPolicy {
+	return a.retentionPolicy
+}
+
+// ListVersions implements secret.Pruner. It reports the numeric version IDs
+// of ref with their backend creation times, oldest first and newest last,
+// omitting DESTROYED versions. A missing secret returns a nil slice and an
+// error wrapping ErrNotFound.
+func (a *Adaptor) ListVersions(ctx context.Context, ref secret.Ref) ([]secret.VersionInfo, error) {
+	if err := validateRef(ref); err != nil {
+		return nil, err
+	}
+	key, err := SecretID(ref.Key)
+	if err != nil {
+		return nil, err
+	}
+	if a.retention == nil {
+		return nil, fmt.Errorf("gsm: list-versions %q: no retention client configured", ref.Key)
+	}
+	versions, err := a.retention.ListVersions(ctx, a.secretParent(key))
+	if err != nil {
+		return nil, a.wrapError("list-versions", ref, err)
+	}
+	type numbered struct {
+		id   int
+		info secret.VersionInfo
+	}
+	parsed := make([]numbered, 0, len(versions))
+	for _, sv := range versions {
+		id := versionID(sv.GetName())
+		if id == "" {
+			return nil, fmt.Errorf("gsm: list-versions %q: backend returned an unparsable version name %q", ref.Key, sv.GetName())
+		}
+		n, err := strconv.Atoi(id)
+		if err != nil || n <= 0 {
+			return nil, fmt.Errorf("gsm: list-versions %q: unparsable version id %q", ref.Key, id)
+		}
+		var createdAt time.Time
+		if ts := sv.GetCreateTime(); ts != nil {
+			createdAt = ts.AsTime().UTC()
+		}
+		parsed = append(parsed, numbered{id: n, info: secret.VersionInfo{ID: id, CreatedAt: createdAt}})
+	}
+	sort.Slice(parsed, func(i, j int) bool { return parsed[i].id < parsed[j].id })
+	out := make([]secret.VersionInfo, len(parsed))
+	for i, p := range parsed {
+		out[i] = p.info
+	}
+	return out, nil
+}
+
+// DeleteVersion implements secret.Pruner. It destroys one version of ref
+// (irreversible, matching Secret Manager semantics); destroyed versions are
+// omitted by ListVersions and pinned reads fail closed. A missing secret or
+// version fails without side effects.
+func (a *Adaptor) DeleteVersion(ctx context.Context, ref secret.Ref, version string) error {
+	if err := validateRef(ref); err != nil {
+		return err
+	}
+	if err := validateVersionToken(version); err != nil {
+		return err
+	}
+	key, err := SecretID(ref.Key)
+	if err != nil {
+		return err
+	}
+	if a.retention == nil {
+		return fmt.Errorf("gsm: delete %q: no retention client configured", ref.Key)
+	}
+	if err := a.retention.DestroyVersion(ctx, a.versionName(key, version)); err != nil {
+		return a.wrapError("delete", ref, err)
+	}
+	return nil
+}
+
+// validateVersionToken applies the same format rules as ref.Version to an
+// explicit version parameter.
+func validateVersionToken(version string) error {
+	if version == "" || version == "." || version == ".." || strings.ContainsAny(version, "/\x00\r\n") {
+		return fmt.Errorf("%w: version %q", ErrInvalidRef, version)
 	}
 	return nil
 }

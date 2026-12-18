@@ -6,7 +6,7 @@ require (
 	cloud.google.com/go/pubsub/v2 v2.10.0
 	cloud.google.com/go/secretmanager v1.26.0
 	github.com/googleapis/gax-go/v2 v2.27.1
-	github.com/maulana-12/secret-plugable-adaptor v0.1.0
+	github.com/maulana-12/secret-plugable-adaptor v0.1.1-0.20261218040235-18f08eaed4f1
 	google.golang.org/grpc v1.86.0
 )
 

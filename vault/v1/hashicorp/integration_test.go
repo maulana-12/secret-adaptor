@@ -114,3 +114,76 @@ func TestIntegrationVaultKVv2(t *testing.T) {
 		t.Fatalf("Get missing version = (%q, %v), want error + nil", gotMissing, err)
 	}
 }
+
+// TestIntegrationPruner exercises the Pruner capability against a real Vault
+// KV v2 mount: listing must be oldest-first, soft-deleted versions must
+// vanish from the listing and fail pinned reads.
+func TestIntegrationPruner(t *testing.T) {
+	address := os.Getenv("VAULT_ADDR")
+	token := os.Getenv("VAULT_TOKEN")
+	if address == "" || token == "" {
+		t.Skip("VAULT_ADDR and VAULT_TOKEN are required")
+	}
+	namespace := os.Getenv("VAULT_NAMESPACE")
+	mount := os.Getenv("VAULT_MOUNT")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	a, err := New(Config{
+		Address:   address,
+		Token:     token,
+		Namespace: namespace,
+		Mount:     mount,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	key := fmt.Sprintf("spa-integration-prune-%d", time.Now().UnixNano())
+	ref := secret.Ref{Adaptor: a.Name(), Key: key}
+
+	var v1, v2 string
+	for i, payload := range [][]byte{[]byte("spa1|prune-1"), []byte("spa1|prune-2")} {
+		buf, err := secret.NewBuffer(append([]byte(nil), payload...))
+		if err != nil {
+			t.Skipf("locked memory unavailable: %v", err)
+		}
+		if err := a.Put(ctx, ref, buf); err != nil {
+			t.Fatalf("Put %d: %v", i+1, err)
+		}
+		_ = buf.Destroy()
+		if i == 0 {
+			v1, err = a.Version(ctx, ref)
+		} else {
+			v2, err = a.Version(ctx, ref)
+		}
+		if err != nil || v1 == "" || v2 == "" {
+			t.Fatalf("Version after Put %d: (%q, %v)", i+1, v2, err)
+		}
+	}
+
+	versions, err := a.ListVersions(ctx, ref)
+	if err != nil {
+		t.Fatalf("ListVersions: %v", err)
+	}
+	if len(versions) != 2 || versions[0].ID != v1 || versions[1].ID != v2 {
+		t.Fatalf("ListVersions = %v, want [%s %s] (oldest first)", versions, v1, v2)
+	}
+	for _, info := range versions {
+		if info.CreatedAt.IsZero() {
+			t.Fatalf("ListVersions version %q has no creation time", info.ID)
+		}
+	}
+
+	if err := a.DeleteVersion(ctx, ref, v1); err != nil {
+		t.Fatalf("DeleteVersion(%q): %v", v1, err)
+	}
+	after, err := a.ListVersions(ctx, ref)
+	if err != nil || len(after) != 1 || after[0].ID != v2 {
+		t.Fatalf("ListVersions after delete = (%v, %v), want [%s]", after, err, v2)
+	}
+	if blob, err := a.Get(ctx, secret.Ref{Adaptor: a.Name(), Key: key, Version: v1}); err == nil || blob != nil {
+		t.Fatalf("pinned read of deleted version = (%v, %v), want fail-closed", blob, err)
+	}
+}

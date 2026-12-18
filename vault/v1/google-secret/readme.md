@@ -49,9 +49,11 @@ Registry name: `gsm`, package Go `gsm`.
 - Grace: `Get(ref.Version = <lama>)` tetap berhasil selama versi ada; versi
   yang sudah dihancurkan/kedaluwarsa → error `ErrNotFound` + payload `nil`
   (tidak fallback ke latest).
-- Adaptor **tidak pernah** memanggil destroy versi. Destruction policy/TTL
-  project harus ≥ grace window (disarankan minimal 24 jam atau sepanjang
-  rollout aplikasi).
+- Retensi versi: module mendeklarasikan `Config.RetentionPolicy`
+  (`KeepVersions`/`MaxAge`, nol = nonaktif) lewat `RetentionPolicy()`; adaptor
+  hanya menyediakan primitif `ListVersions`/`DeleteVersion` dan Hub yang
+  memutuskan serta mengeksekusi penghapusan. Adaptor tidak memakai
+  `version_destroy_ttl` GSM.
 - Ciphertext hasil re-seal `hub.Rewrap` disimpan byte-identical sebagai versi
   baru.
 
@@ -59,11 +61,12 @@ Registry name: `gsm`, package Go `gsm`.
 
 ```go
 type Config struct {
-    ProjectID    string
-    Client       Client               // interface; *secretmanager.Client memenuhinya
-    Subscription string               // opsional; ID pendek atau projects/<p>/subscriptions/<id>
-    Receiver     NotificationReceiver // opsional untuk test (default: Pub/Sub v2 client)
-    OnWatchError func(error)          // opsional: observability hook saat receive error
+    ProjectID       string
+    Client          Client               // interface; *secretmanager.Client memenuhinya
+    RetentionPolicy secret.RetentionPolicy // opsional; policy retensi versi yang dideklarasikan module
+    Subscription    string               // opsional; ID pendek atau projects/<p>/subscriptions/<id>
+    Receiver        NotificationReceiver // opsional untuk test (default: Pub/Sub v2 client)
+    OnWatchError    func(error)          // opsional: observability hook saat receive error
 }
 
 func New(ctx context.Context, cfg Config) (*Adaptor, error)

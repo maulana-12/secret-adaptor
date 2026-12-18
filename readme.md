@@ -68,8 +68,8 @@ dalamnya sebagai satu direktori = satu modul.
 
 | Path | Registry (`Name()`) | Kontrak wajib | Capability opsional | Status |
 | --- | --- | --- | --- | --- |
-| `vault/v1/google-secret` | `gsm` | `Name`, `Get` | `Versioner`, `Writer`, `Watcher` (Pub/Sub) | implemented |
-| `vault/v1/hashicorp` | `vault` | `Name`, `Get` | `Versioner`, `Writer` | implemented |
+| `vault/v1/google-secret` | `gsm` | `Name`, `Get` | `Versioner`, `Writer`, `Watcher` (Pub/Sub), `Pruner` (destroy) | implemented |
+| `vault/v1/hashicorp` | `vault` | `Name`, `Get` | `Versioner`, `Writer`, `Pruner` (soft-delete) | implemented |
 | `vault/v1/others/<backend>` | pilih sendiri | `Name`, `Get` | sesuai backend | bucket |
 | `module/v1/jwt` | `jwt-hs256`, `jwt-hs256-verify` | `Name`, `Run` | — | implemented |
 | `module/v1/other/<op>` | pilih sendiri | `Name`, `Run` | — | bucket |
@@ -96,13 +96,17 @@ Rotasi adalah masalah inti repo adaptor ini:
   `secret.TransitionPolicy` `immediate`|`duration`, default 24 jam).
 - **Grace period:** setelah versi baru dibuat, versi lama harus tetap bisa
   dibaca lewat `Ref.Version` selama window retensi. Adaptor:
-  - tidak pernah menghapus/men-destroy versi lama saat `Put`/`Rotate`/event;
+  - tidak memutuskan retensi sendiri dan tidak menghapus versi saat
+    `Put`/`Rotate`/event; module hanya mendeklarasikan `RetentionPolicy`
+    (`KeepVersions`/`MaxAge`) lewat `Pruner.RetentionPolicy()`, lalu Hub yang
+    mengevaluasi dan menghapus lewat primitif `ListVersions`/`DeleteVersion`;
   - melayani `Get` per versi; versi hilang → error jelas + payload `nil`
     (bukan fallback ke latest);
   - tidak punya cache internal "latest"; `Version` berubah setelah rotasi;
   - menyimpan ciphertext hasil re-seal `Rewrap` byte-identical.
-- **Retensi backend ≥ grace:** GSM destruction policy/TTL; Vault
-  `max_versions`/`delete_version_after`.
+- **Retensi backend:** tidak memakai TTL native backend (`version_destroy_ttl`
+  GSM / `delete_version_after` Vault); kebijakan jumlah/umur cukup diatur sekali
+  di `Config.RetentionPolicy` masing-masing module, lalu Hub yang mengeksekusi.
 - **JWT:** rotasi kunci HMAC lewat `Writer`; verifikasi token lama selama
   grace memakai dual-ref (`Ref` latest lalu `Ref{Version: lama}`). `VerifyOp`
   memvalidasi `exp`/`nbf` (opsional leeway, `RequireExp`, `ExpectedIssuer`,

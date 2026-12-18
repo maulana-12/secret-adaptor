@@ -30,12 +30,13 @@ Error sentinel yang diekspor:
 
 ```go
 type Config struct {
-    Address    string
-    Token      string
-    TokenFunc  func(ctx context.Context) (string, error) // opsional, per-request
-    Namespace  string
-    Mount      string // default "secret"
-    HTTPClient *http.Client
+    Address         string
+    Token           string
+    TokenFunc       func(ctx context.Context) (string, error) // opsional, per-request
+    Namespace       string
+    Mount           string // default "secret"
+    HTTPClient      *http.Client
+    RetentionPolicy secret.RetentionPolicy // opsional; policy retensi versi yang dideklarasikan module
 }
 
 func New(cfg Config) (*Adaptor, error)
@@ -86,10 +87,11 @@ func New(cfg Config) (*Adaptor, error)
 - Grace: `Get` dengan `?version=<lama>` tetap berhasil selama versi ada;
   versi yang sudah dihapus/destroyed/kedaluwarsa → `ErrNotFound` + payload
   `nil` (tidak fallback ke latest).
-- Adaptor **tidak pernah** memanggil endpoint delete/destroy. Retensi diatur
-  di metadata secret: `max_versions` (default 10) dan `delete_version_after`
-  harus ≥ grace window (atau `delete_version_after` tidak diset), agar versi
-  lama tidak hilang sebelum rollout selesai.
+- Retensi versi: module mendeklarasikan `Config.RetentionPolicy`
+  (`KeepVersions`/`MaxAge`, nol = nonaktif) lewat `RetentionPolicy()`; adaptor
+  hanya menyediakan primitif `ListVersions`/`DeleteVersion` dan Hub yang
+  memutuskan serta mengeksekusi penghapusan (bukan `delete_version_after`
+  metadata Vault).
 - Ciphertext hasil re-seal `hub.Rewrap` disimpan byte-identical sebagai versi
   baru di field `value` (base64).
 

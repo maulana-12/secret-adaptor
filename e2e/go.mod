@@ -5,7 +5,7 @@ go 1.27.5
 require (
 	github.com/maulana-12/secret-adaptor/module/v1/jwt v0.0.0
 	github.com/maulana-12/secret-adaptor/vault/v1/hashicorp v0.0.0
-	github.com/maulana-12/secret-plugable-adaptor v0.1.0
+	github.com/maulana-12/secret-plugable-adaptor v0.1.1-0.20261218040235-18f08eaed4f1
 )
 
 require (

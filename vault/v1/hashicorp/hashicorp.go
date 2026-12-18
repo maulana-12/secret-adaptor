@@ -15,8 +15,10 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	vault "github.com/hashicorp/vault/api"
 	"github.com/maulana-12/secret-plugable-adaptor/secret"
@@ -62,16 +64,22 @@ type Config struct {
 	// HTTPClient overrides the SDK HTTP client (for example for custom TLS,
 	// proxies, or tests).
 	HTTPClient *http.Client
+	// RetentionPolicy declares this module adaptor's Hub-enforced version
+	// retention policy (KeepVersions count and/or MaxAge TTL). Zero disables
+	// Hub pruning (fail-safe); the Hub evaluates and deletes through the
+	// Pruner primitives, never via Vault engine metadata.
+	RetentionPolicy secret.RetentionPolicy
 }
 
 // Adaptor is a secret backend adaptor for HashiCorp Vault KV v2.
-// It implements secret.Adaptor, secret.Versioner, and secret.Writer. It does
-// not implement Watcher or Rotator: KV v2 has no native push notifications
-// and does not generate rotated values itself.
+// It implements secret.Adaptor, secret.Versioner, secret.Writer, and
+// secret.Pruner. It does not implement Watcher or Rotator: KV v2 has no
+// native push notifications and does not generate rotated values itself.
 type Adaptor struct {
-	client    *vault.Client
-	mount     string
-	tokenFunc func(ctx context.Context) (string, error)
+	client          *vault.Client
+	mount           string
+	tokenFunc       func(ctx context.Context) (string, error)
+	retentionPolicy secret.RetentionPolicy
 }
 
 // New constructs a Vault KV v2 adaptor.
@@ -98,7 +106,12 @@ func New(cfg Config) (*Adaptor, error) {
 	} else {
 		client.ClearNamespace()
 	}
-	return &Adaptor{client: client, mount: mount, tokenFunc: cfg.TokenFunc}, nil
+	return &Adaptor{
+		client:          client,
+		mount:           mount,
+		tokenFunc:       cfg.TokenFunc,
+		retentionPolicy: cfg.RetentionPolicy,
+	}, nil
 }
 
 // Name implements secret.Adaptor.
@@ -249,6 +262,132 @@ func (a *Adaptor) clientFor(ctx context.Context) (*vault.Client, error) {
 	}
 	client.SetToken(token)
 	return client, nil
+}
+
+// RetentionPolicy implements secret.Pruner, returning the policy this module
+// adaptor declares for Hub-enforced version retention.
+func (a *Adaptor) RetentionPolicy() secret.RetentionPolicy {
+	return a.retentionPolicy
+}
+
+// ListVersions implements secret.Pruner. It reads KV v2 metadata and reports
+// the versions of ref with their creation times, oldest first, omitting
+// versions that are already deleted (deletion_time set) or destroyed. A
+// missing secret returns a nil slice and an error wrapping ErrNotFound.
+// Versions without a parsable creation time are reported with a zero
+// CreatedAt (the Hub treats unknown age as unexpired, fail-safe).
+func (a *Adaptor) ListVersions(ctx context.Context, ref secret.Ref) ([]secret.VersionInfo, error) {
+	if err := validateRef(ref); err != nil {
+		return nil, err
+	}
+	client, err := a.clientFor(ctx)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := client.Logical().ReadWithContext(ctx, a.path("metadata", ref.Key))
+	if err != nil {
+		return nil, a.wrapError("list-versions", ref, err)
+	}
+	if resp == nil || resp.Data == nil {
+		return nil, fmt.Errorf("%w: vault: list-versions %q", ErrNotFound, ref.Key)
+	}
+	rawVersions, ok := resp.Data["versions"]
+	if !ok || rawVersions == nil {
+		return nil, fmt.Errorf("%w: vault: list-versions %q: missing versions map", ErrInvalidPayload, ref.Key)
+	}
+	entries, ok := rawVersions.(map[string]interface{})
+	if !ok {
+		return nil, fmt.Errorf("%w: vault: list-versions %q: versions is not an object", ErrInvalidPayload, ref.Key)
+	}
+	type numbered struct {
+		id   int
+		info secret.VersionInfo
+	}
+	parsed := make([]numbered, 0, len(entries))
+	for id, entry := range entries {
+		n, err := strconv.Atoi(id)
+		if err != nil || n <= 0 {
+			return nil, fmt.Errorf("%w: vault: list-versions %q: invalid version id %q", ErrInvalidPayload, ref.Key, id)
+		}
+		m, _ := entry.(map[string]interface{})
+		if m != nil && kvVersionGone(m) {
+			continue
+		}
+		var createdAt time.Time
+		if m != nil {
+			if raw, err := time.Parse(time.RFC3339Nano, stringish(m["created_time"])); err == nil {
+				createdAt = raw.UTC()
+			}
+		}
+		parsed = append(parsed, numbered{id: n, info: secret.VersionInfo{ID: id, CreatedAt: createdAt}})
+	}
+	sort.Slice(parsed, func(i, j int) bool { return parsed[i].id < parsed[j].id })
+	out := make([]secret.VersionInfo, len(parsed))
+	for i, p := range parsed {
+		out[i] = p.info
+	}
+	return out, nil
+}
+
+// DeleteVersion implements secret.Pruner via the KV v2 soft-delete endpoint,
+// so a mistaken retention window stays recoverable until the backend destroys
+// the version. Unknown or already-deleted versions fail without side effects.
+func (a *Adaptor) DeleteVersion(ctx context.Context, ref secret.Ref, version string) error {
+	if err := validateRef(ref); err != nil {
+		return err
+	}
+	n, err := strconv.Atoi(version)
+	if err != nil || n <= 0 || strconv.Itoa(n) != version {
+		return fmt.Errorf("%w: version %q must be a positive decimal integer", ErrInvalidRef, version)
+	}
+	existing, err := a.ListVersions(ctx, ref)
+	if err != nil {
+		return err
+	}
+	found := false
+	for _, info := range existing {
+		if info.ID == version {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return fmt.Errorf("%w: vault: delete %q version %q", ErrNotFound, ref.Key, version)
+	}
+	client, err := a.clientFor(ctx)
+	if err != nil {
+		return err
+	}
+	if _, err := client.Logical().WriteWithContext(ctx, a.path("delete", ref.Key), map[string]interface{}{
+		"versions": []string{version},
+	}); err != nil {
+		return a.wrapError("delete", ref, err)
+	}
+	return nil
+}
+
+// kvVersionGone reports whether a KV v2 metadata version entry is destroyed
+// or already deleted (deletion_time set).
+func kvVersionGone(entry map[string]interface{}) bool {
+	if d, ok := entry["destroyed"]; ok {
+		if b, ok := d.(bool); ok && b {
+			return true
+		}
+	}
+	return stringish(entry["deletion_time"]) != ""
+}
+
+// stringish extracts a string value that the Vault SDK may decode as a plain
+// string or a json.Number.
+func stringish(v interface{}) string {
+	switch s := v.(type) {
+	case string:
+		return s
+	case json.Number:
+		return s.String()
+	default:
+		return ""
+	}
 }
 
 func (a *Adaptor) path(kind, key string) string {

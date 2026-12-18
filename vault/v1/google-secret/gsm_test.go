@@ -18,13 +18,16 @@ import (
 	"github.com/maulana-12/secret-plugable-adaptor/secret"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 // fakeClient is an in-memory Secret Manager implementation covering the
 // subset used by the adaptor (access/add/get-version/create). It stores the
 // exact bytes passed to AddSecretVersion, mirroring the proto bytes contract.
+// fakeVersion mirrors one Secret Manager secret version.
 type fakeVersion struct {
 	payload []byte
+	created time.Time
 	state   secretmanagerpb.SecretVersion_State
 }
 
@@ -152,6 +155,7 @@ func (f *fakeClient) AddSecretVersion(ctx context.Context, req *secretmanagerpb.
 	payload := append([]byte(nil), req.GetPayload().GetData()...)
 	sec.versions = append(sec.versions, &fakeVersion{
 		payload: payload,
+		created: time.Now().UTC(),
 		state:   secretmanagerpb.SecretVersion_ENABLED,
 	})
 	id := strconv.Itoa(len(sec.versions))
@@ -219,6 +223,66 @@ func (f *fakeClient) destroy(key, version string) {
 	}
 }
 
+// ListVersions implements VersionRetention, returning every non-DESTROYED
+// version resource of the parent secret with creation times, oldest first.
+func (f *fakeClient) ListVersions(ctx context.Context, parent string) ([]*secretmanagerpb.SecretVersion, error) {
+	if err := f.ctxErr(ctx); err != nil {
+		return nil, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	project, key, err := parseSecretParent(parent)
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	if project != f.project {
+		return nil, status.Error(codes.NotFound, "project not found")
+	}
+	sec, ok := f.secrets[key]
+	if !ok {
+		return nil, status.Error(codes.NotFound, "secret not found")
+	}
+	var versions []*secretmanagerpb.SecretVersion
+	for i, ver := range sec.versions {
+		if ver.state == secretmanagerpb.SecretVersion_DESTROYED {
+			continue
+		}
+		name := fmt.Sprintf("projects/%s/secrets/%s/versions/%d", f.project, key, i+1)
+		sv := &secretmanagerpb.SecretVersion{Name: name, State: ver.state}
+		if !ver.created.IsZero() {
+			sv.CreateTime = timestamppb.New(ver.created)
+		}
+		versions = append(versions, sv)
+	}
+	return versions, nil
+}
+
+// DestroyVersion implements VersionRetention, irreversibly destroying one
+// version. Unknown or already-destroyed versions fail with NotFound.
+func (f *fakeClient) DestroyVersion(ctx context.Context, name string) error {
+	if err := f.ctxErr(ctx); err != nil {
+		return err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	project, key, version, err := parseSecretVersionName(name)
+	if err != nil {
+		return status.Error(codes.InvalidArgument, err.Error())
+	}
+	if project != f.project {
+		return status.Error(codes.NotFound, "project not found")
+	}
+	_, ver, err := f.resolveVersion(key, version)
+	if err != nil {
+		return err
+	}
+	if ver.state == secretmanagerpb.SecretVersion_DESTROYED {
+		return status.Error(codes.NotFound, "secret version already destroyed")
+	}
+	ver.state = secretmanagerpb.SecretVersion_DESTROYED
+	return nil
+}
+
 func (f *fakeClient) stored(key string) [][]byte {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -261,6 +325,95 @@ func put(t *testing.T, a *Adaptor, ref secret.Ref, payload []byte) {
 func TestConformance(t *testing.T) {
 	a, _ := newTestAdaptor(t)
 	adaptortest.Conformance(t, a)
+}
+
+func TestPrunerListAndDelete(t *testing.T) {
+	a, _ := newTestAdaptor(t)
+	ctx := context.Background()
+	ref := secret.Ref{Adaptor: a.Name(), Key: "db/password"}
+
+	put(t, a, ref, []byte("one"))
+	put(t, a, ref, []byte("two"))
+	put(t, a, ref, []byte("three"))
+
+	versions, err := a.ListVersions(ctx, ref)
+	if err != nil {
+		t.Fatalf("ListVersions: %v", err)
+	}
+	if len(versions) != 3 || versions[0].ID != "1" || versions[1].ID != "2" || versions[2].ID != "3" {
+		t.Fatalf("ListVersions = %v, want [1 2 3]", versions)
+	}
+
+	if err := a.DeleteVersion(ctx, ref, "1"); err != nil {
+		t.Fatalf("DeleteVersion(1): %v", err)
+	}
+	after, err := a.ListVersions(ctx, ref)
+	if err != nil {
+		t.Fatalf("ListVersions after delete: %v", err)
+	}
+	if len(after) != 2 || after[0].ID != "2" || after[1].ID != "3" {
+		t.Fatalf("ListVersions after delete = %v, want [2 3]", after)
+	}
+
+	// A pinned read of the destroyed version fails closed with a nil payload.
+	blob, err := a.Get(ctx, secret.Ref{Adaptor: a.Name(), Key: ref.Key, Version: "1"})
+	if err == nil {
+		t.Fatal("Get of a destroyed version must fail")
+	}
+	if blob != nil {
+		t.Fatal("Get of a destroyed version must not return a payload")
+	}
+	if !errors.Is(err, ErrNotFound) {
+		t.Fatalf("Get of a destroyed version err = %v, want ErrNotFound", err)
+	}
+
+	// Unknown versions and absent keys fail without side effects.
+	if err := a.DeleteVersion(ctx, ref, "99"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("DeleteVersion(99) err = %v, want ErrNotFound", err)
+	}
+	if err := a.DeleteVersion(ctx, ref, "no/such"); !errors.Is(err, ErrInvalidRef) {
+		t.Fatalf("DeleteVersion(no/such) err = %v, want ErrInvalidRef", err)
+	}
+	absent := secret.Ref{Adaptor: a.Name(), Key: "definitely-absent"}
+	if got, err := a.ListVersions(ctx, absent); err == nil {
+		t.Fatal("ListVersions on an absent key must fail")
+	} else if got != nil {
+		t.Fatal("ListVersions on an absent key must return a nil slice")
+	} else if !errors.Is(err, ErrNotFound) {
+		t.Fatalf("ListVersions absent err = %v, want ErrNotFound", err)
+	}
+
+	// Numeric ordering survives double-digit versions: 1..13 ascending.
+	for i := 4; i <= 13; i++ {
+		put(t, a, ref, []byte(strconv.Itoa(i)))
+	}
+	ordered, err := a.ListVersions(ctx, ref)
+	if err != nil {
+		t.Fatalf("ListVersions 13: %v", err)
+	}
+	for i, info := range ordered {
+		if info.ID != strconv.Itoa(i+2) { // v1 destroyed, so ids start at 2
+			t.Fatalf("ListVersions[%d].ID = %q, want %q", i, info.ID, strconv.Itoa(i+2))
+		}
+		if info.CreatedAt.IsZero() {
+			t.Fatalf("ListVersions[%d] has no creation time", i)
+		}
+	}
+}
+
+func TestRetentionPolicyConfig(t *testing.T) {
+	a, err := New(context.Background(), Config{
+		ProjectID:       "test-project",
+		Client:          newFakeClient("test-project"),
+		RetentionPolicy: secret.RetentionPolicy{KeepVersions: 2, MaxAge: time.Hour},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	got := a.RetentionPolicy()
+	if got.KeepVersions != 2 || got.MaxAge != time.Hour {
+		t.Fatalf("RetentionPolicy = %+v, want keep=2 maxAge=1h", got)
+	}
 }
 
 func TestName(t *testing.T) {
