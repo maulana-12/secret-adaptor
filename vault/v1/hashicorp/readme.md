@@ -32,6 +32,7 @@ Error sentinel yang diekspor:
 type Config struct {
     Address    string
     Token      string
+    TokenFunc  func(ctx context.Context) (string, error) // opsional, per-request
     Namespace  string
     Mount      string // default "secret"
     HTTPClient *http.Client
@@ -43,6 +44,11 @@ func New(cfg Config) (*Adaptor, error)
 - `Address` wajib. `Token` dan `Namespace` di-set eksplisit dari config,
   **bukan** dibaca diam-diam dari `VAULT_TOKEN`/`VAULT_NAMESPACE`; env
   tersebut di-override (termasuk namespace dikosongkan bila config kosong).
+- `TokenFunc` opsional untuk token short-lived/renewable: dipanggil pada
+  setiap `Get`/`Version`/`Put`, lalu token diterapkan ke clone client
+  per-request sehingga aman konkuren dan tidak memutasi client bersama. Jika
+  diisi, `Token` statis diabaikan; error atau token kosong gagal-closed
+  sebelum menghubungi Vault.
 - `HTTPClient` opsional untuk TLS/proxy kustom atau test (`httptest`).
 - `Mount` boleh berisi slash (mis. `team/kv`); leading/trailing slash
   dinormalisasi. Mount kosong memakai `secret`.
@@ -93,8 +99,8 @@ func New(cfg Config) (*Adaptor, error)
   yang meniru `/v1/<mount>/data/<key>` dan `/v1/<mount>/metadata/<key>`.
 - Unit test pemetaan path/mount/versi, base64 biner, payload kosong, error 404,
   payload tersimpan invalid, ref invalid tanpa memanggil backend, isolasi
-  env/token/namespace, custom HTTP client, buffer destroyed, ctx cancel, dan
-  akses konkuren (`-race`).
+  env/token/namespace, custom HTTP client, buffer destroyed, ctx cancel,
+  `TokenFunc` per-request/fail-closed/konkuren, dan akses konkuren (`-race`).
 - Rotasi & grace: `Get ?version=<lama>` setelah `Put` versi baru, `Version` =
   `current_version` berubah, `Put` tidak pernah memanggil delete, tiga versi
   tetap ada, versi terhapus/destroyed/missing → `ErrNotFound` + payload nil,

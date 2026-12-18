@@ -507,12 +507,13 @@ var _ Client = (*secretmanager.Client)(nil)
 
 // fakeReceiver is a NotificationReceiver driven directly by tests.
 type fakeReceiver struct {
-	mu      sync.Mutex
-	sub     string
-	handle  func(context.Context, map[string]string, []byte)
-	calls   int
-	gen     int
-	started chan struct{}
+	mu       sync.Mutex
+	sub      string
+	handle   func(context.Context, map[string]string, []byte)
+	calls    int
+	gen      int
+	failures int
+	started  chan struct{}
 }
 
 func newFakeReceiver() *fakeReceiver {
@@ -526,11 +527,23 @@ func (f *fakeReceiver) Receive(ctx context.Context, subscription string, handle 
 	f.calls++
 	f.gen++
 	gen := f.gen
+	fail := f.failures > 0
+	if fail {
+		f.failures--
+	}
 	f.mu.Unlock()
 
 	select {
 	case f.started <- struct{}{}:
 	default:
+	}
+	if fail {
+		f.mu.Lock()
+		if f.gen == gen {
+			f.handle = nil
+		}
+		f.mu.Unlock()
+		return errors.New("simulated receive failure")
 	}
 	<-ctx.Done()
 
@@ -540,6 +553,12 @@ func (f *fakeReceiver) Receive(ctx context.Context, subscription string, handle 
 	}
 	f.mu.Unlock()
 	return nil
+}
+
+func (f *fakeReceiver) failNext(n int) {
+	f.mu.Lock()
+	f.failures = n
+	f.mu.Unlock()
 }
 
 func (f *fakeReceiver) waitStarted(t *testing.T) {
@@ -810,5 +829,55 @@ func TestWatcherContextCancel(t *testing.T) {
 
 	if _, _, err := a.Watch(context.Background(), secret.Ref{Adaptor: "gsm", Key: ""}); !errors.Is(err, ErrInvalidRef) {
 		t.Fatalf("Watch empty key error = %v, want ErrInvalidRef", err)
+	}
+}
+
+func TestWatcherRetriesAfterReceiveError(t *testing.T) {
+	fc := newFakeClient("test-project")
+	fr := newFakeReceiver()
+	fr.failNext(1)
+	errCh := make(chan error, 4)
+	a, err := New(context.Background(), Config{
+		ProjectID:    "test-project",
+		Client:       fc,
+		Subscription: "retry-sub",
+		Receiver:     fr,
+		OnWatchError: func(err error) { errCh <- err },
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ref := secret.Ref{Adaptor: "gsm", Key: "retry-key"}
+	put(t, a, ref, []byte("spa1|v1"))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	events, stop, err := a.Watch(ctx, ref)
+	if err != nil {
+		t.Fatalf("Watch: %v", err)
+	}
+	defer func() { _ = stop() }()
+
+	fr.waitStarted(t)
+	select {
+	case got := <-errCh:
+		if got == nil {
+			t.Fatal("OnWatchError got nil error")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("OnWatchError was not called")
+	}
+	// The shared receive loop must restart after the transient failure.
+	fr.waitStarted(t)
+	if got := fr.callCount(); got < 2 {
+		t.Fatalf("Receive calls = %d, want retry after failure", got)
+	}
+
+	sid, _ := SecretID(ref.Key)
+	secretRes := "projects/test-project/secrets/" + sid
+	fr.emit(versionAddedAttrs(secretRes, "2", nil), nil)
+	ev := waitEvent(t, events)
+	if ev.OldVersion != "1" || ev.NewVersion != "2" || ev.Reason != secret.EventNotify {
+		t.Fatalf("event after retry = %+v", ev)
 	}
 }

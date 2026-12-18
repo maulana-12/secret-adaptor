@@ -46,8 +46,15 @@ type Config struct {
 	// Address is the Vault server URL, e.g. "https://vault.example.com".
 	Address string
 	// Token is the Vault token used for requests. It may be empty only for
-	// deployments that allow unauthenticated access.
+	// deployments that allow unauthenticated access. When TokenFunc is set,
+	// TokenFunc is used instead (the static Token is ignored).
 	Token string
+	// TokenFunc optionally supplies a token for each request. Use it with
+	// short-lived or renewable tokens: the adaptor calls it for every Get,
+	// Version, and Put and applies the returned token to a per-call client
+	// clone without mutating shared client state. Returning an error or an
+	// empty/whitespace token fails the operation before contacting Vault.
+	TokenFunc func(ctx context.Context) (string, error)
 	// Namespace is the optional Vault Enterprise namespace.
 	Namespace string
 	// Mount is the KV v2 mount path. Empty selects DefaultMount ("secret").
@@ -62,8 +69,9 @@ type Config struct {
 // not implement Watcher or Rotator: KV v2 has no native push notifications
 // and does not generate rotated values itself.
 type Adaptor struct {
-	client *vault.Client
-	mount  string
+	client    *vault.Client
+	mount     string
+	tokenFunc func(ctx context.Context) (string, error)
 }
 
 // New constructs a Vault KV v2 adaptor.
@@ -90,7 +98,7 @@ func New(cfg Config) (*Adaptor, error) {
 	} else {
 		client.ClearNamespace()
 	}
-	return &Adaptor{client: client, mount: mount}, nil
+	return &Adaptor{client: client, mount: mount, tokenFunc: cfg.TokenFunc}, nil
 }
 
 // Name implements secret.Adaptor.
@@ -104,15 +112,16 @@ func (a *Adaptor) Get(ctx context.Context, ref secret.Ref) ([]byte, error) {
 	if err := validateRef(ref); err != nil {
 		return nil, err
 	}
+	client, err := a.clientFor(ctx)
+	if err != nil {
+		return nil, err
+	}
 	path := a.path("data", ref.Key)
-	var (
-		resp *vault.Secret
-		err  error
-	)
+	var resp *vault.Secret
 	if ref.Version == "" {
-		resp, err = a.client.Logical().ReadWithContext(ctx, path)
+		resp, err = client.Logical().ReadWithContext(ctx, path)
 	} else {
-		resp, err = a.client.Logical().ReadWithDataWithContext(ctx, path, map[string][]string{
+		resp, err = client.Logical().ReadWithDataWithContext(ctx, path, map[string][]string{
 			"version": {ref.Version},
 		})
 	}
@@ -157,7 +166,11 @@ func (a *Adaptor) Version(ctx context.Context, ref secret.Ref) (string, error) {
 	if err := validateRef(ref); err != nil {
 		return "", err
 	}
-	resp, err := a.client.Logical().ReadWithContext(ctx, a.path("metadata", ref.Key))
+	client, err := a.clientFor(ctx)
+	if err != nil {
+		return "", err
+	}
+	resp, err := client.Logical().ReadWithContext(ctx, a.path("metadata", ref.Key))
 	if err != nil {
 		return "", a.wrapError("version", ref, err)
 	}
@@ -199,7 +212,11 @@ func (a *Adaptor) Put(ctx context.Context, ref secret.Ref, value *secret.Buffer)
 	clear(payload)
 	payload = nil
 
-	resp, err := a.client.Logical().WriteWithContext(ctx, a.path("data", ref.Key), map[string]interface{}{
+	client, err := a.clientFor(ctx)
+	if err != nil {
+		return err
+	}
+	resp, err := client.Logical().WriteWithContext(ctx, a.path("data", ref.Key), map[string]interface{}{
 		"data": map[string]interface{}{
 			"value": encoded,
 		},
@@ -211,6 +228,27 @@ func (a *Adaptor) Put(ctx context.Context, ref secret.Ref, value *secret.Buffer)
 		return fmt.Errorf("vault: put %q: backend returned an empty response", ref.Key)
 	}
 	return nil
+}
+
+// clientFor returns the base client for static-token configurations, or a
+// per-call clone with a freshly obtained token when Config.TokenFunc is set.
+func (a *Adaptor) clientFor(ctx context.Context) (*vault.Client, error) {
+	if a.tokenFunc == nil {
+		return a.client, nil
+	}
+	token, err := a.tokenFunc(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("vault: obtain token: %w", err)
+	}
+	if strings.TrimSpace(token) == "" {
+		return nil, errors.New("vault: token func returned an empty token")
+	}
+	client, err := a.client.Clone()
+	if err != nil {
+		return nil, fmt.Errorf("vault: clone client: %w", err)
+	}
+	client.SetToken(token)
+	return client, nil
 }
 
 func (a *Adaptor) path(kind, key string) string {

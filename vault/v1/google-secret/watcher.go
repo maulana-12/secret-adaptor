@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
 	pubsub "cloud.google.com/go/pubsub/v2"
 	"github.com/maulana-12/secret-plugable-adaptor/secret"
@@ -18,6 +19,10 @@ const (
 	eventVersionAdded = "SECRET_VERSION_ADD"
 
 	watchBufferSize = 16
+
+	watchRetryInitial = 100 * time.Millisecond
+	watchRetryMax     = 30 * time.Second
+	watchHealthyRun   = 30 * time.Second
 )
 
 // NotificationReceiver abstracts receiving Pub/Sub messages for a
@@ -142,11 +147,7 @@ func (a *Adaptor) Watch(ctx context.Context, ref secret.Ref) (<-chan secret.Even
 		a.watch.done = done
 		go func() {
 			defer close(done)
-			if a.receiver != nil && a.subscription != "" {
-				_ = a.receiver.Receive(receiveCtx, a.subscription, a.dispatch)
-				return
-			}
-			<-receiveCtx.Done()
+			a.receiveLoop(receiveCtx)
 		}()
 	}
 	a.watch.mu.Unlock()
@@ -194,6 +195,50 @@ func (a *Adaptor) stopWatcher(w *refWatcher) {
 	if cancel != nil {
 		cancel()
 		<-done
+	}
+}
+
+// receiveLoop owns the shared subscription receive loop. A returned Receive
+// error is not terminal: while any Watch is still active the loop retries
+// with capped exponential backoff. This prevents a transient Pub/Sub failure
+// from silently disabling notifications for every existing and future watcher.
+func (a *Adaptor) receiveLoop(ctx context.Context) {
+	if a.receiver == nil || a.subscription == "" {
+		<-ctx.Done()
+		return
+	}
+
+	backoff := watchRetryInitial
+	for {
+		started := time.Now()
+		err := a.receiver.Receive(ctx, a.subscription, a.dispatch)
+		if ctx.Err() != nil {
+			return
+		}
+		if time.Since(started) >= watchHealthyRun {
+			backoff = watchRetryInitial
+		}
+		if err != nil && a.onWatchError != nil {
+			a.onWatchError(err)
+		}
+		timer := time.NewTimer(backoff)
+		select {
+		case <-ctx.Done():
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			return
+		case <-timer.C:
+		}
+		if backoff < watchRetryMax {
+			backoff *= 2
+			if backoff > watchRetryMax {
+				backoff = watchRetryMax
+			}
+		}
 	}
 }
 

@@ -25,13 +25,18 @@ Aturan:
 - Input non-JSON dibungkus menjadi `{"data":"<base64url>"}` supaya op menerima
   byte apa pun dan tetap lolos `ConformanceOp`.
 - Verifikasi memakai `hmac.Equal` (constant-time); token invalid (malformed,
-  signature salah, `alg` selain HS256, payload bukan JSON valid) menghasilkan
-  `valid:false` tanpa error, bukan panic.
+  signature salah, `alg` selain HS256, payload bukan JSON valid/object,
+  klaim temporal invalid) menghasilkan `valid:false` tanpa error, bukan panic.
 - Buffer nil/destroyed → `secret.ErrBufferDestroyed`; kunci kosong →
   `ErrEmptyKey` (fail-closed, dicek sebelum parsing token).
-- Klaim tidak divalidasi (mis. `exp`); itu kebijakan caller.
-- Type yang diekspor: `SignOp{}`, `VerifyOp{}`, konstanta `SignOpName`
-  (`jwt-hs256`), `VerifyOpName` (`jwt-hs256-verify`), `ErrEmptyKey`.
+- `VerifyOp` zero value memvalidasi klaim temporal `exp` dan `nbf` bila ada
+  (tanpa leeway). Field opsional: `Leeway` (toleransi clock skew),
+  `ExpectedIssuer`, `ExpectedAudience` (string atau array), `RequireExp`,
+  dan `Now` (clock injection untuk test). Klaim lain (mis. `iat`) tidak
+  divalidasi.
+- Type yang diekspor: `SignOp{}`, `VerifyOp{}` (dengan field validasi
+  opsional), konstanta `SignOpName` (`jwt-hs256`), `VerifyOpName`
+  (`jwt-hs256-verify`), `ErrEmptyKey`.
 
 ## Rotasi & grace period
 
@@ -53,6 +58,8 @@ Aturan:
 - Vektor uji HS256 (jwt.io), token tampered/wrong key/malformed/`alg:none`,
   payload non-JSON wrapper, buffer destroyed, kunci kosong, ctx batal, akses
   konkuren (`-race`), dan pemastian hasil tidak mengandung byte kunci.
+- Validasi klaim: `exp`/`nbf` kedaluwarsa/belum berlaku, leeway, `RequireExp`,
+  `iss`, `aud` string/array, tipe klaim invalid, dan payload bukan object.
 - Grace: token dari kunci versi lama gagal dengan kunci baru lalu
   terverifikasi lewat `Ref{Version: lama}`; token baru terverifikasi dengan
   latest. Ini pola dual-ref di caller.

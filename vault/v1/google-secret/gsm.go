@@ -67,6 +67,11 @@ type Config struct {
 	// tests; when nil and Subscription is set, New creates a Pub/Sub client
 	// using Application Default Credentials.
 	Receiver NotificationReceiver
+	// OnWatchError is an optional observability hook invoked whenever the
+	// shared Pub/Sub receive loop returns an error and is about to retry. The
+	// callback runs synchronously on the receive-loop goroutine, so it must
+	// return quickly and must not block or call Watch/stop.
+	OnWatchError func(error)
 }
 
 // Adaptor is a secret backend adaptor for Google Secret Manager.
@@ -77,6 +82,7 @@ type Adaptor struct {
 	client       Client
 	receiver     NotificationReceiver
 	subscription string
+	onWatchError func(error)
 	watch        *watchState
 	closers      []func() error
 }
@@ -92,8 +98,9 @@ func New(ctx context.Context, cfg Config) (*Adaptor, error) {
 		return nil, fmt.Errorf("%w: invalid project id %q", ErrInvalidRef, cfg.ProjectID)
 	}
 	a := &Adaptor{
-		projectID: cfg.ProjectID,
-		watch:     newWatchState(),
+		projectID:    cfg.ProjectID,
+		onWatchError: cfg.OnWatchError,
+		watch:        newWatchState(),
 	}
 	if cfg.Client != nil {
 		a.client = cfg.Client

@@ -63,6 +63,7 @@ type Config struct {
     Client       Client               // interface; *secretmanager.Client memenuhinya
     Subscription string               // opsional; ID pendek atau projects/<p>/subscriptions/<id>
     Receiver     NotificationReceiver // opsional untuk test (default: Pub/Sub v2 client)
+    OnWatchError func(error)          // opsional: observability hook saat receive error
 }
 
 func New(ctx context.Context, cfg Config) (*Adaptor, error)
@@ -89,6 +90,11 @@ func SecretID(key string) (string, error)
 - Satu subscription hanya menjalankan **satu** `Receive` aktif per adaptor
   (aturan Pub/Sub); semua `Watch` berbagi receive loop itu dan event di-fan-out
   ke watcher dengan secret ID yang cocok.
+- Jika `Receive` gagal/kembali saat masih ada watcher aktif, shared loop
+  retry dengan exponential backoff (100ms → maks 30s, cap) dan memanggil
+  `OnWatchError` bila di-set; error tidak lagi mematikan notifikasi diam-diam.
+  `OnWatchError` berjalan sinkron di goroutine receive, jadi harus cepat dan
+  tidak boleh memanggil `Watch`/`stop`.
 - Event metadata-only (data pesan diabaikan), pengiriman ke channel
   non-blocking (buffer 16; event bisa di-drop bila subscriber lambat — polling
   `Versioner` tetap menjadi fallback), `stop` idempoten, dan `ctx` batal
@@ -109,7 +115,8 @@ func SecretID(key string) (string, error)
   ciphertext re-seal roundtrip byte-identical.
 - Test watcher: event metadata-only untuk secret yang cocok, filter secret/event
   lain, old/new version, shared receive/fan-out, `stop` idempoten, `ctx` batal,
-  dan mode idle saat `Subscription` kosong.
+  retry setelah error `Receive` + hook `OnWatchError`, dan mode idle saat
+  `Subscription` kosong.
 - Integration test (`//go:build integration`) ada di `integration_test.go`;
   butuh `GOOGLE_CLOUD_PROJECT` + ADC, skip bila env tidak ada, dan tidak jalan
   di CI default. Jalankan:

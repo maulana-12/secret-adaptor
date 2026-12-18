@@ -826,3 +826,116 @@ func TestPositiveInt(t *testing.T) {
 		}
 	}
 }
+
+func TestTokenFuncUsesFreshTokenPerRequest(t *testing.T) {
+	f, srv := newFakeVault(t)
+	var calls int32
+	a, err := New(Config{
+		Address: srv.URL,
+		Token:   "static-ignored",
+		TokenFunc: func(ctx context.Context) (string, error) {
+			if err := ctx.Err(); err != nil {
+				return "", err
+			}
+			n := atomic.AddInt32(&calls, 1)
+			return fmt.Sprintf("dynamic-%d", n), nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ref := secret.Ref{Adaptor: a.Name(), Key: "token-func/key"}
+
+	putPayload(t, a, ref, []byte("first"))
+	if got, err := a.Get(context.Background(), ref); err != nil || !bytes.Equal(got, []byte("first")) {
+		t.Fatalf("Get = (%q, %v), want first", got, err)
+	}
+	if got, err := a.Version(context.Background(), ref); err != nil || got != "1" {
+		t.Fatalf("Version = (%q, %v), want 1", got, err)
+	}
+
+	f.mu.Lock()
+	tokens := append([]string(nil), f.tokens...)
+	f.mu.Unlock()
+	if len(tokens) != 3 {
+		t.Fatalf("backend requests = %d, want 3", len(tokens))
+	}
+	for i, token := range tokens {
+		want := fmt.Sprintf("dynamic-%d", i+1)
+		if token != want {
+			t.Fatalf("request %d token = %q, want %q", i+1, token, want)
+		}
+	}
+}
+
+func TestTokenFuncErrorsFailClosed(t *testing.T) {
+	f, srv := newFakeVault(t)
+	a, err := New(Config{
+		Address: srv.URL,
+		TokenFunc: func(context.Context) (string, error) {
+			return "", errors.New("token backend unavailable")
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ref := secret.Ref{Adaptor: a.Name(), Key: "token-func/error"}
+	if got, err := a.Get(context.Background(), ref); err == nil || got != nil {
+		t.Fatalf("Get = (%q, %v), want error + nil", got, err)
+	}
+	if _, err := a.Version(context.Background(), ref); err == nil {
+		t.Fatal("Version succeeded despite token error")
+	}
+	buf, err := secret.NewBuffer([]byte("value"))
+	if err != nil {
+		t.Skipf("locked memory unavailable: %v", err)
+	}
+	defer func() { _ = buf.Destroy() }()
+	if err := a.Put(context.Background(), ref, buf); err == nil {
+		t.Fatal("Put succeeded despite token error")
+	}
+	if f.requests != 0 {
+		t.Fatalf("backend requests = %d, want 0", f.requests)
+	}
+
+	empty, err := New(Config{
+		Address: srv.URL,
+		TokenFunc: func(context.Context) (string, error) {
+			return "   ", nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("New empty token func: %v", err)
+	}
+	if got, err := empty.Get(context.Background(), ref); err == nil || got != nil {
+		t.Fatalf("Get with empty token = (%q, %v), want error + nil", got, err)
+	}
+}
+
+func TestTokenFuncConcurrentRequests(t *testing.T) {
+	f, srv := newFakeVault(t)
+	f.expectedToken = "shared-dynamic-token"
+	a, err := New(Config{
+		Address: srv.URL,
+		TokenFunc: func(context.Context) (string, error) {
+			return "shared-dynamic-token", nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ref := secret.Ref{Adaptor: a.Name(), Key: "token-func/concurrent"}
+	putPayload(t, a, ref, []byte("value"))
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if got, err := a.Get(context.Background(), ref); err != nil || !bytes.Equal(got, []byte("value")) {
+				t.Errorf("Get = (%q, %v), want value", got, err)
+			}
+		}()
+	}
+	wg.Wait()
+}

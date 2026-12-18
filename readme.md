@@ -104,7 +104,9 @@ Rotasi adalah masalah inti repo adaptor ini:
 - **Retensi backend ≥ grace:** GSM destruction policy/TTL; Vault
   `max_versions`/`delete_version_after`.
 - **JWT:** rotasi kunci HMAC lewat `Writer`; verifikasi token lama selama
-  grace memakai dual-ref (`Ref` latest lalu `Ref{Version: lama}`).
+  grace memakai dual-ref (`Ref` latest lalu `Ref{Version: lama}`). `VerifyOp`
+  memvalidasi `exp`/`nbf` (opsional leeway, `RequireExp`, `ExpectedIssuer`,
+  `ExpectedAudience`); token invalid tetap `valid:false` dengan error nil.
 
 Detail lengkap ada di knowledge base
 (`.knowledges/features/adaptor-collection/rotation-and-grace.md`).
@@ -208,6 +210,16 @@ cd module/v1/jwt && go test -race ./...
 `scripts/check.sh` melewati `vet`/`test` untuk modul yang belum punya file Go,
 jadi repo ini tetap hijau selama tahap struktur. Skrip ini juga menjalankan
 uji end-to-end `e2e/` dengan Hub upstream.
+
+Catatan produksi:
+
+- Vault mendukung `Config.TokenFunc` untuk token short-lived/renewable per
+  request; tanpa itu `Config.Token` statis dipakai sampai adaptor dibuat ulang.
+- Watcher GSM retry dengan exponential backoff saat `Receive` error dan
+  memanggil `Config.OnWatchError`; polling `Versioner` tetap fallback.
+- Retensi backend (Vault `max_versions`/`delete_version_after`, GSM
+  destruction policy/TTL) dan provisioning Pub/Sub/IAM tetap tanggung jawab
+  operator; set nilainya ≥ grace window.
 
 Integration test backend asli berada di balik build tag `integration` dan
 tidak berjalan di CI default. Workflow

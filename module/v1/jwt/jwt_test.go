@@ -3,11 +3,14 @@ package jwt
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/maulana-12/secret-plugable-adaptor/adaptortest"
 	"github.com/maulana-12/secret-plugable-adaptor/secret"
@@ -248,4 +251,74 @@ func TestConcurrentSignVerify(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
+}
+
+func verifyWith(t *testing.T, op VerifyOp, key, token []byte) []byte {
+	t.Helper()
+	buf := newBuffer(t, key)
+	defer func() { _ = buf.Destroy() }()
+	out, err := op.Run(context.Background(), buf, token)
+	if err != nil {
+		t.Fatalf("VerifyOp.Run: %v", err)
+	}
+	return out
+}
+
+func requireValid(t *testing.T, result, wantPayload []byte) {
+	t.Helper()
+	if !bytes.Equal(result, wantPayload) {
+		t.Fatalf("payload = %s, want %s", result, wantPayload)
+	}
+}
+
+func TestVerifyValidatesTemporalClaims(t *testing.T) {
+	fixedNow := func() time.Time { return time.Unix(1000, 0) }
+	key := knownKey()
+
+	cases := []struct {
+		name    string
+		payload string
+		op      VerifyOp
+		valid   bool
+	}{
+		{name: "exp future", payload: `{"sub":"a","exp":1001}`, op: VerifyOp{Now: fixedNow}, valid: true},
+		{name: "exp at now", payload: `{"sub":"a","exp":1000}`, op: VerifyOp{Now: fixedNow}, valid: false},
+		{name: "exp expired with leeway", payload: `{"sub":"a","exp":998}`, op: VerifyOp{Now: fixedNow, Leeway: 5 * time.Second}, valid: true},
+		{name: "exp invalid type", payload: `{"sub":"a","exp":"tomorrow"}`, op: VerifyOp{Now: fixedNow}, valid: false},
+		{name: "nbf future", payload: `{"sub":"a","nbf":1001}`, op: VerifyOp{Now: fixedNow}, valid: false},
+		{name: "nbf past", payload: `{"sub":"a","nbf":999}`, op: VerifyOp{Now: fixedNow}, valid: true},
+		{name: "nbf future within leeway", payload: `{"sub":"a","nbf":1004}`, op: VerifyOp{Now: fixedNow, Leeway: 5 * time.Second}, valid: true},
+		{name: "nbf invalid type", payload: `{"sub":"a","nbf":true}`, op: VerifyOp{Now: fixedNow}, valid: false},
+		{name: "require exp missing", payload: `{"sub":"a"}`, op: VerifyOp{Now: fixedNow, RequireExp: true}, valid: false},
+		{name: "require exp present", payload: `{"sub":"a","exp":1001}`, op: VerifyOp{Now: fixedNow, RequireExp: true}, valid: true},
+		{name: "issuer match", payload: `{"sub":"a","iss":"issuer-a"}`, op: VerifyOp{ExpectedIssuer: "issuer-a"}, valid: true},
+		{name: "issuer mismatch", payload: `{"sub":"a","iss":"issuer-b"}`, op: VerifyOp{ExpectedIssuer: "issuer-a"}, valid: false},
+		{name: "issuer missing", payload: `{"sub":"a"}`, op: VerifyOp{ExpectedIssuer: "issuer-a"}, valid: false},
+		{name: "audience string match", payload: `{"sub":"a","aud":"api"}`, op: VerifyOp{ExpectedAudience: "api"}, valid: true},
+		{name: "audience array match", payload: `{"sub":"a","aud":["web","api"]}`, op: VerifyOp{ExpectedAudience: "api"}, valid: true},
+		{name: "audience mismatch", payload: `{"sub":"a","aud":["web"]}`, op: VerifyOp{ExpectedAudience: "api"}, valid: false},
+		{name: "audience invalid type", payload: `{"sub":"a","aud":42}`, op: VerifyOp{ExpectedAudience: "api"}, valid: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			token := sign(t, key, []byte(tc.payload))
+			got := verifyWith(t, tc.op, key, token)
+			if tc.valid {
+				requireValid(t, got, []byte(tc.payload))
+				return
+			}
+			requireInvalid(t, got)
+		})
+	}
+}
+
+func TestVerifyRejectsNonObjectPayload(t *testing.T) {
+	payload := []byte(`["not","an","object"]`)
+	header := base64.RawURLEncoding.EncodeToString(jwtHeader)
+	body := base64.RawURLEncoding.EncodeToString(payload)
+	signingInput := header + "." + body
+	mac := hmac.New(sha256.New, knownKey())
+	_, _ = mac.Write([]byte(signingInput))
+	token := signingInput + "." + base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+	requireInvalid(t, verifyWith(t, VerifyOp{}, knownKey(), []byte(token)))
 }
