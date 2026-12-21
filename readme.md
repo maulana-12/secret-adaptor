@@ -13,7 +13,7 @@ Core, locked-RAM enclave, envelope `spa1`, dan `KeyProvider` tetap milik
 upstream. Repo ini **tidak** menyalin atau mem-fork core; setiap adaptor
 mengimpor API publik upstream sebagai library.
 
-> **Status: adaptor inti lengkap (v0.1.0) + ter-pin upstream `v0.1.5` —
+> **Status: adaptor inti lengkap (v0.1.1) + ter-pin upstream `v0.1.5` —
 > API retensi dan deklarasi secret rotasi upstream (`SecretSpecProvider`)
 > tersinkron.** GSM
 > (`vault/v1/google-secret`) dengan
@@ -158,8 +158,8 @@ ini untuk pengembangan lokal:
 | E2E (test-only) | `github.com/maulana-12/secret-adaptor/e2e` |
 
 Rilis per modul memakai tag berprefiks path (mis.
-`vault/v1/google-secret/v0.1.0`, `vault/v1/hashicorp/v0.1.0`,
-`module/v1/jwt/v0.1.0`). Modul `e2e` test-only tidak dirilis sebagai library.
+`vault/v1/google-secret/v0.1.1`, `vault/v1/hashicorp/v0.1.1`,
+`module/v1/jwt/v0.1.1`). Modul `e2e` test-only tidak dirilis sebagai library.
 
 Adaptor baru di bucket mendapat module path mengikuti path-nya, mis.
 `github.com/maulana-12/secret-adaptor/vault/v1/others/<backend>`.
