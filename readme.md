@@ -13,8 +13,9 @@ Core, locked-RAM enclave, envelope `spa1`, dan `KeyProvider` tetap milik
 upstream. Repo ini **tidak** menyalin atau mem-fork core; setiap adaptor
 mengimpor API publik upstream sebagai library.
 
-> **Status: adaptor inti lengkap (v0.1.0) + tersinkron dengan API retensi
-> dan deklarasi secret rotasi upstream (`SecretSpecProvider`).** GSM
+> **Status: adaptor inti lengkap (v0.1.0) + ter-pin upstream `v0.1.5` —
+> API retensi dan deklarasi secret rotasi upstream (`SecretSpecProvider`)
+> tersinkron.** GSM
 > (`vault/v1/google-secret`) dengan
 > `Get`/`Put`/`Version`/`Watch`/`Pruner`, HashiCorp Vault KV v2
 > (`vault/v1/hashicorp`) dengan `Get`/`Put`/`Version`/`Pruner`, dan JWT HS256
@@ -163,14 +164,17 @@ Rilis per modul memakai tag berprefiks path (mis.
 Adaptor baru di bucket mendapat module path mengikuti path-nya, mis.
 `github.com/maulana-12/secret-adaptor/vault/v1/others/<backend>`.
 
-Semua modul memakai Go `1.27.5`, sama dengan upstream. Saat mulai
-mengimplementasikan adaptor:
+Semua modul memakai Go `1.27.5`, sama dengan upstream, dan saat ini ter-pin
+pada upstream `v0.1.5`. Saat mulai mengimplementasikan adaptor:
 
 ```bash
 cd vault/v1/google-secret
 go get github.com/maulana-12/secret-plugable-adaptor@latest
 go mod tidy
 ```
+
+Saat upstream merilis versi baru, naikkan pin-nya bersamaan di semua modul
+dan selaraskan dokumen (lihat milestone sinkronisasi di knowledge base).
 
 Karena root bukan modul, `go build ./...` dari root memang gagal. Jalankan
 perintah di dalam direktori modul, atau pakai `scripts/check.sh`.
@@ -250,6 +254,10 @@ Catatan produksi:
   request; tanpa itu `Config.Token` statis dipakai sampai adaptor dibuat ulang.
 - Watcher GSM retry dengan exponential backoff saat `Receive` error dan
   memanggil `Config.OnWatchError`; polling `Versioner` tetap fallback.
+- GSM fail-closed pada versi `DISABLED` (`ErrVersionDisabled` — akses akan
+  gagal `FAILED_PRECONDITION`) dan mendukung `Config.Replication` untuk
+  policy replikasi secret yang dibuat `Put` (default automatic; set
+  user-managed/CMEK bila project policy menuntut).
 - Retensi versi: module mendeklarasikan `Config.RetentionPolicy` dan adaptor
   menyediakan `secret.Pruner`; Hub yang mengevaluasi/menghapus (versi latest
   dilindungi dari TTL, urutan timestamp tidak valid → `ErrInvalidVersionOrder`).
