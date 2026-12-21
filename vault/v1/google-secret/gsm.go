@@ -39,6 +39,10 @@ var (
 	// ErrVersionDestroyed is returned by Version when the reported version is
 	// in the DESTROYED state.
 	ErrVersionDestroyed = errors.New("gsm: secret version destroyed")
+	// ErrVersionDisabled is returned by Version when the reported version is
+	// in the DISABLED state (AccessSecretVersion would fail with
+	// FAILED_PRECONDITION).
+	ErrVersionDisabled = errors.New("gsm: secret version disabled")
 	// ErrInvalidSubscription is returned when Config.Subscription is neither a
 	// subscription ID nor a projects/<project>/subscriptions/<id> resource name.
 	ErrInvalidSubscription = errors.New("gsm: invalid subscription")
@@ -80,6 +84,11 @@ type Config struct {
 	// tests; when nil and Subscription is set, New creates a Pub/Sub client
 	// using Application Default Credentials.
 	Receiver NotificationReceiver
+	// Replication controls the replication policy used when Put auto-creates a
+	// missing secret. Nil defaults to automatic replication. Set this to a
+	// user-managed replication (for example with CMEK) when project policy
+	// requires it; the adaptor does not mutate the value.
+	Replication *secretmanagerpb.Replication
 	// OnWatchError is an optional observability hook invoked whenever the
 	// shared Pub/Sub receive loop returns an error and is about to retry. The
 	// callback runs synchronously on the receive-loop goroutine, so it must
@@ -106,6 +115,7 @@ type Adaptor struct {
 	retentionPolicy secret.RetentionPolicy
 	receiver        NotificationReceiver
 	subscription    string
+	replication     *secretmanagerpb.Replication
 	onWatchError    func(error)
 	watch           *watchState
 	closers         []func() error
@@ -121,9 +131,18 @@ func New(ctx context.Context, cfg Config) (*Adaptor, error) {
 	if strings.ContainsAny(cfg.ProjectID, "/\x00\r\n") {
 		return nil, fmt.Errorf("%w: invalid project id %q", ErrInvalidRef, cfg.ProjectID)
 	}
+	replication := cfg.Replication
+	if replication == nil {
+		replication = &secretmanagerpb.Replication{
+			Replication: &secretmanagerpb.Replication_Automatic_{
+				Automatic: &secretmanagerpb.Replication_Automatic{},
+			},
+		}
+	}
 	a := &Adaptor{
 		projectID:       cfg.ProjectID,
 		retentionPolicy: cfg.RetentionPolicy,
+		replication:     replication,
 		onWatchError:    cfg.OnWatchError,
 		watch:           newWatchState(),
 	}
@@ -231,8 +250,11 @@ func (a *Adaptor) Version(ctx context.Context, ref secret.Ref) (string, error) {
 	if err != nil {
 		return "", a.wrapError("version", ref, err)
 	}
-	if resp.GetState() == secretmanagerpb.SecretVersion_DESTROYED {
+	switch resp.GetState() {
+	case secretmanagerpb.SecretVersion_DESTROYED:
 		return "", fmt.Errorf("%w: gsm: version %q", ErrVersionDestroyed, ref.Key)
+	case secretmanagerpb.SecretVersion_DISABLED:
+		return "", fmt.Errorf("%w: gsm: version %q", ErrVersionDisabled, ref.Key)
 	}
 	id := versionID(resp.GetName())
 	if id == "" {
@@ -288,11 +310,7 @@ func (a *Adaptor) Put(ctx context.Context, ref secret.Ref, value *secret.Buffer)
 		Parent:   a.projectName(),
 		SecretId: key,
 		Secret: &secretmanagerpb.Secret{
-			Replication: &secretmanagerpb.Replication{
-				Replication: &secretmanagerpb.Replication_Automatic_{
-					Automatic: &secretmanagerpb.Replication_Automatic{},
-				},
-			},
+			Replication: a.replication,
 		},
 	})
 	if cerr != nil && status.Code(cerr) != codes.AlreadyExists {

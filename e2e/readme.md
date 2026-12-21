@@ -29,6 +29,18 @@ yang merangkai adaptor nyata dengan Hub upstream:
 - `TestEndToEndRelayVaultAndFakeAdaptor`
   - `Hub.Relay` dua arah Vault ↔ fake adaptor menyalin ciphertext `spa1`
     byte-identical, dan token tetap terverifikasi dari tujuan relay.
+- `TestEndToEndRotateForUsesModuleSecretSpec`
+  - `hub.RotateFor(ctx, ref, jwt.SignOpName)` dan `hub.RotateForOps` dengan
+    kedua op JWT, tanpa generator eksplisit: kunci yang di-generate Hub
+    mengikuti `SecretSpec` modul — 256-bit raw (32 byte, diverifikasi lewat
+    probe op metadata-only), token tetap bisa ditandatangani/diverifikasi,
+    token lama gagal di latest tetapi lolos lewat `Ref{Version: "1"}`, dan
+    nama op yang tidak dikenal gagal closed dengan `ErrOpNotFound`.
+- `TestEndToEndHubPruneProtectsLatest`
+  - `Hub.Prune` dengan `RetentionPolicy{KeepVersions: 2, MaxAge: 1h}` pada
+    adaptor HashiCorp nyata: versi di luar count window dan yang melewati TTL
+    dihapus, tetapi versi latest tetap dilindungi meskipun semua versi sudah
+    lebih tua dari `MaxAge`; pinned read versi terhapus gagal `ErrNotFound`.
 
 ## Menjalankan
 

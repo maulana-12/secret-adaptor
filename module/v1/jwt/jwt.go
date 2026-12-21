@@ -30,6 +30,10 @@ const (
 // would make every token trivially forgeable, so it fails closed.
 var ErrEmptyKey = errors.New("jwt: empty hmac key")
 
+// hmacKeyBits is the entropy the HS256 ops require from rotated secrets: a
+// 256-bit key matches the SHA-256 output size, as recommended for HMAC.
+const hmacKeyBits = 256
+
 var jwtHeader = []byte(`{"alg":"HS256","typ":"JWT"}`)
 
 // SignOp signs JSON claims (or arbitrary bytes wrapped as {"data": ...}) into
@@ -38,6 +42,15 @@ type SignOp struct{}
 
 // Name implements secret.OpAdaptor.
 func (SignOp) Name() string { return SignOpName }
+
+// SecretSpec implements secret.SecretSpecProvider: rotations performed for
+// this op (hub.RotateFor, hub.RotateForOps, or CLI rotate --op) generate a
+// 256-bit raw secret that is consumed directly as HMAC key material. The
+// declaration is metadata only — the Hub still generates, locks, seals, and
+// fans out the material, and validates the spec fail-closed at RegisterOp.
+func (SignOp) SecretSpec() secret.SecretSpec {
+	return secret.SecretSpec{EntropyBits: hmacKeyBits, Format: secret.SecretFormatRaw}
+}
 
 // Run implements secret.OpAdaptor.
 //
@@ -97,6 +110,13 @@ type VerifyOp struct {
 
 // Name implements secret.OpAdaptor.
 func (VerifyOp) Name() string { return VerifyOpName }
+
+// SecretSpec implements secret.SecretSpecProvider with the same declaration
+// as SignOp: both ops consume the same HMAC key, so rotations resolved
+// against either (or both, via hub.RotateForOps) yield a 256-bit raw key.
+func (VerifyOp) SecretSpec() secret.SecretSpec {
+	return secret.SecretSpec{EntropyBits: hmacKeyBits, Format: secret.SecretFormatRaw}
+}
 
 // Run implements secret.OpAdaptor.
 func (op VerifyOp) Run(ctx context.Context, plain *secret.Buffer, in []byte) ([]byte, error) {

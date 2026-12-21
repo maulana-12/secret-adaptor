@@ -34,8 +34,9 @@ type fakeVault struct {
 }
 
 type fakeKVSecret struct {
-	current  int
-	versions map[int]string // base64 payloads
+	current   int
+	versions  map[int]string    // base64 payloads
+	createdAt map[int]time.Time // per-version metadata created_time
 }
 
 func newFakeVault(t *testing.T, token string) (*fakeVault, *httptest.Server) {
@@ -68,6 +69,7 @@ func (f *fakeVault) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	dataPrefix := "/v1/" + f.mount + "/data/"
 	metadataPrefix := "/v1/" + f.mount + "/metadata/"
+	deletePrefix := "/v1/" + f.mount + "/delete/"
 	path := r.URL.Path
 
 	switch {
@@ -77,6 +79,9 @@ func (f *fakeVault) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	case strings.HasPrefix(path, metadataPrefix):
 		key := strings.TrimPrefix(path, metadataPrefix)
 		f.handleMetadata(w, r, key)
+	case strings.HasPrefix(path, deletePrefix):
+		key := strings.TrimPrefix(path, deletePrefix)
+		f.handleDelete(w, r, key)
 	default:
 		f.writeError(w, http.StatusNotFound, "unsupported path")
 	}
@@ -137,12 +142,16 @@ func (f *fakeVault) handleData(w http.ResponseWriter, r *http.Request, key strin
 		f.mu.Lock()
 		sec := f.secret[key]
 		if sec == nil {
-			sec = &fakeKVSecret{versions: make(map[int]string)}
+			sec = &fakeKVSecret{
+				versions:  make(map[int]string),
+				createdAt: make(map[int]time.Time),
+			}
 			f.secret[key] = sec
 		}
 		sec.current++
 		version := sec.current
 		sec.versions[version] = value
+		sec.createdAt[version] = time.Now().UTC()
 		f.mu.Unlock()
 		f.writeJSON(w, http.StatusOK, map[string]interface{}{
 			"data": map[string]interface{}{"version": version},
@@ -160,8 +169,19 @@ func (f *fakeVault) handleMetadata(w http.ResponseWriter, r *http.Request, key s
 	f.mu.Lock()
 	sec := f.secret[key]
 	current := 0
+	versions := make(map[string]interface{})
 	if sec != nil {
 		current = sec.current
+		for version, created := range sec.createdAt {
+			if _, active := sec.versions[version]; !active {
+				continue
+			}
+			versions[strconv.Itoa(version)] = map[string]interface{}{
+				"created_time":  created.UTC().Format(time.RFC3339Nano),
+				"deletion_time": "",
+				"destroyed":     false,
+			}
+		}
 	}
 	f.mu.Unlock()
 	if current == 0 {
@@ -169,8 +189,54 @@ func (f *fakeVault) handleMetadata(w http.ResponseWriter, r *http.Request, key s
 		return
 	}
 	f.writeJSON(w, http.StatusOK, map[string]interface{}{
-		"data": map[string]interface{}{"current_version": current},
+		"data": map[string]interface{}{
+			"current_version": current,
+			"versions":        versions,
+		},
 	})
+}
+
+func (f *fakeVault) handleDelete(w http.ResponseWriter, r *http.Request, key string) {
+	if r.Method != http.MethodPost && r.Method != http.MethodPut {
+		f.writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var body struct {
+		Versions []string `json:"versions"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		f.writeError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	f.mu.Lock()
+	sec := f.secret[key]
+	if sec != nil {
+		for _, raw := range body.Versions {
+			version, err := strconv.Atoi(raw)
+			if err != nil {
+				continue
+			}
+			delete(sec.versions, version)
+			delete(sec.createdAt, version)
+		}
+	}
+	f.mu.Unlock()
+	f.writeJSON(w, http.StatusOK, map[string]interface{}{"data": map[string]interface{}{}})
+}
+
+func (f *fakeVault) setCreatedAt(key string, times map[int]time.Time) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	sec := f.secret[key]
+	if sec == nil {
+		return
+	}
+	if sec.createdAt == nil {
+		sec.createdAt = make(map[int]time.Time)
+	}
+	for version, at := range times {
+		sec.createdAt[version] = at
+	}
 }
 
 func (f *fakeVault) versionCount(key string) int {
@@ -309,6 +375,111 @@ func (e *testEnv) verifyInvalid(t *testing.T, ref secret.Ref, token []byte) {
 	got := e.execute(t, ref, jwt.VerifyOpName, token)
 	if !bytes.Contains(got, []byte(`"valid":false`)) {
 		t.Fatalf("verify result = %s, want valid:false", got)
+	}
+}
+
+// keyLenProbe is a test-only module adaptor that records the plaintext length
+// it sees (metadata only — never the material) so tests can assert the shape
+// of secrets the Hub generated from a module's declared SecretSpec.
+type keyLenProbe struct {
+	mu     sync.Mutex
+	sawLen int
+}
+
+func (p *keyLenProbe) Name() string { return "e2e-key-len-probe" }
+
+// Run implements secret.OpAdaptor. It only stores the plaintext length and
+// returns a fixed finished result; the material never leaves the buffer.
+func (p *keyLenProbe) Run(ctx context.Context, plain *secret.Buffer, _ []byte) ([]byte, error) {
+	if plain == nil || plain.IsDestroyed() {
+		return nil, secret.ErrBufferDestroyed
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := plain.Reveal(func(raw []byte) error {
+		p.mu.Lock()
+		p.sawLen = len(raw)
+		p.mu.Unlock()
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	return []byte("{}"), nil
+}
+
+func (p *keyLenProbe) sawPlaintextLen() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.sawLen
+}
+
+// TestEndToEndRotateForUsesModuleSecretSpec proves the real jwt module's
+// SecretSpecProvider declaration drives hub.RotateFor/RotateForOps against
+// the real HashiCorp vault: rotations without an explicit generator produce
+// a 256-bit raw HMAC key (32 bytes), usable end to end by both JWT ops.
+func TestEndToEndRotateForUsesModuleSecretSpec(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+	key := "jwt/spec-key"
+	ref := secret.Ref{Adaptor: hashicorp.RegistryName, Key: key}
+
+	// newTestEnv registers jwt.SignOp/VerifyOp via hub.RegisterOp; the Hub
+	// validated their declared SecretSpec fail-closed during setup.
+	probe := &keyLenProbe{}
+	if err := env.hub.RegisterOp(probe); err != nil {
+		t.Fatalf("RegisterOp(probe): %v", err)
+	}
+
+	// Rotating for the sign op without a generator must honor the module's
+	// declared spec: 256 bits of raw entropy.
+	if err := env.hub.RotateFor(ctx, ref, jwt.SignOpName, hashicorp.RegistryName); err != nil {
+		t.Fatalf("RotateFor(%s): %v", jwt.SignOpName, err)
+	}
+	if got := env.store.versionCount(key); got != 1 {
+		t.Fatalf("version count after RotateFor = %d, want 1", got)
+	}
+	if _, err := env.hub.Execute(ctx, ref, probe.Name(), nil); err != nil {
+		t.Fatalf("Execute probe after RotateFor: %v", err)
+	}
+	if got := probe.sawPlaintextLen(); got != 32 {
+		t.Fatalf("stored secret len = %d, want 32 (256-bit raw spec of %s)", got, jwt.SignOpName)
+	}
+
+	// The spec-shaped key signs and verifies end to end.
+	claims := []byte(`{"sub":"spec-probe"}`)
+	token := env.sign(t, ref, claims)
+	env.verify(t, ref, token, claims)
+
+	// RotateForOps reconciles both JWT ops (identical specs compose) and
+	// writes the next version with the same declared shape.
+	if err := env.hub.RotateForOps(ctx, ref, []string{jwt.SignOpName, jwt.VerifyOpName}, hashicorp.RegistryName); err != nil {
+		t.Fatalf("RotateForOps: %v", err)
+	}
+	if got := env.store.versionCount(key); got != 2 {
+		t.Fatalf("version count after RotateForOps = %d, want 2", got)
+	}
+	if _, err := env.hub.Execute(ctx, ref, probe.Name(), nil); err != nil {
+		t.Fatalf("Execute probe after RotateForOps: %v", err)
+	}
+	if got := probe.sawPlaintextLen(); got != 32 {
+		t.Fatalf("stored secret len after RotateForOps = %d, want 32", got)
+	}
+
+	// The old token fails against the rotated latest key, but still verifies
+	// through the explicit old-version ref (grace period dual-ref pattern).
+	env.verifyInvalid(t, ref, token)
+	oldRef := ref
+	oldRef.Version = "1"
+	env.verify(t, oldRef, token, claims)
+
+	// Unknown op names fail closed and name the offending entry.
+	err := env.hub.RotateFor(ctx, ref, "ghost-op")
+	if !errors.Is(err, secret.ErrOpNotFound) {
+		t.Fatalf("RotateFor(ghost-op) error = %v, want ErrOpNotFound", err)
+	}
+	if !strings.Contains(err.Error(), `"ghost-op"`) {
+		t.Fatalf("RotateFor error should name the unknown op, got %v", err)
 	}
 }
 
@@ -488,8 +659,88 @@ func TestEndToEndRelayVaultAndFakeAdaptor(t *testing.T) {
 	}
 }
 
+// TestEndToEndHubPruneProtectsLatest exercises the upstream pruner contract
+// through the real HashiCorp adaptor: KeepVersions removes versions outside
+// the count window, MaxAge removes older versions, but the newest (latest)
+// version is always protected from age-based deletion even when every version
+// is older than MaxAge.
+func TestEndToEndHubPruneProtectsLatest(t *testing.T) {
+	store, srv := newFakeVault(t, "e2e-vault-token")
+	adaptor, err := hashicorp.New(hashicorp.Config{
+		Address:    srv.URL,
+		Token:      "e2e-vault-token",
+		HTTPClient: srv.Client(),
+		RetentionPolicy: secret.RetentionPolicy{
+			KeepVersions: 2,
+			MaxAge:       time.Hour,
+		},
+	})
+	if err != nil {
+		t.Fatalf("hashicorp.New: %v", err)
+	}
+	hub, err := secret.New()
+	if err != nil {
+		t.Fatalf("secret.New: %v", err)
+	}
+	t.Cleanup(func() { _ = hub.Close() })
+	if err := hub.Register(adaptor); err != nil {
+		t.Fatalf("hub.Register: %v", err)
+	}
+
+	ctx := context.Background()
+	ref := secret.Ref{Adaptor: hashicorp.RegistryName, Key: "retention/prune-key"}
+	for _, payload := range []string{"v1", "v2", "v3"} {
+		buf, err := secret.NewBuffer([]byte(payload))
+		if err != nil {
+			t.Skipf("locked memory unavailable: %v", err)
+		}
+		putErr := adaptor.Put(ctx, ref, buf)
+		_ = buf.Destroy()
+		if putErr != nil {
+			t.Fatalf("Put(%s): %v", payload, putErr)
+		}
+	}
+
+	// All three versions are older than MaxAge, ordered oldest-first.
+	base := time.Now().UTC().Add(-4 * time.Hour)
+	store.setCreatedAt(ref.Key, map[int]time.Time{
+		1: base,
+		2: base.Add(time.Hour),
+		3: base.Add(2 * time.Hour),
+	})
+
+	deleted, err := hub.Prune(ctx, ref)
+	if err != nil {
+		t.Fatalf("Hub.Prune: %v", err)
+	}
+	if len(deleted) != 2 || deleted[0] != "1" || deleted[1] != "2" {
+		t.Fatalf("Hub.Prune deleted = %v, want [1 2] (v3 latest protected)", deleted)
+	}
+
+	remaining, err := adaptor.ListVersions(ctx, ref)
+	if err != nil {
+		t.Fatalf("ListVersions after prune: %v", err)
+	}
+	if len(remaining) != 1 || remaining[0].ID != "3" {
+		t.Fatalf("remaining versions = %+v, want only v3", remaining)
+	}
+	latest, err := adaptor.Get(ctx, ref)
+	if err != nil || !bytes.Equal(latest, []byte("v3")) {
+		t.Fatalf("Get latest after prune = (%q, %v), want v3", latest, err)
+	}
+	oldRef := ref
+	oldRef.Version = "1"
+	if blob, err := adaptor.Get(ctx, oldRef); !errors.Is(err, hashicorp.ErrNotFound) || blob != nil {
+		t.Fatalf("Get pruned v1 = (%q, %v), want nil + ErrNotFound", blob, err)
+	}
+}
+
 var (
 	_ secret.Adaptor   = (*hashicorp.Adaptor)(nil)
 	_ secret.OpAdaptor = jwt.SignOp{}
 	_ secret.OpAdaptor = jwt.VerifyOp{}
+
+	// The real jwt ops declare their rotation requirements to the Hub.
+	_ secret.SecretSpecProvider = jwt.SignOp{}
+	_ secret.SecretSpecProvider = jwt.VerifyOp{}
 )

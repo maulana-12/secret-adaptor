@@ -13,12 +13,16 @@ Core, locked-RAM enclave, envelope `spa1`, dan `KeyProvider` tetap milik
 upstream. Repo ini **tidak** menyalin atau mem-fork core; setiap adaptor
 mengimpor API publik upstream sebagai library.
 
-> **Status: adaptor inti lengkap (v0.1.0).** GSM (`vault/v1/google-secret`)
-> dengan `Get`/`Put`/`Version`/`Watch`, HashiCorp Vault KV v2
-> (`vault/v1/hashicorp`) dengan `Get`/`Put`/`Version`, dan JWT HS256
-> (`module/v1/jwt`) dengan sign + verify semuanya implemented dan lulus
-> conformance. Uji end-to-end dengan Hub upstream (`e2e/`) lulus, audit
-> keamanan selesai, dan setiap modul adaptor punya tag rilis. Bucket
+> **Status: adaptor inti lengkap (v0.1.0) + tersinkron dengan API retensi
+> dan deklarasi secret rotasi upstream (`SecretSpecProvider`).** GSM
+> (`vault/v1/google-secret`) dengan
+> `Get`/`Put`/`Version`/`Watch`/`Pruner`, HashiCorp Vault KV v2
+> (`vault/v1/hashicorp`) dengan `Get`/`Put`/`Version`/`Pruner`, dan JWT HS256
+> (`module/v1/jwt`) dengan sign + verify + `SecretSpec` (256-bit raw)
+> semuanya implemented dan lulus conformance. Uji end-to-end dengan Hub
+> upstream (`e2e/`) lulus, termasuk `Hub.Prune` yang melindungi versi
+> latest dan `Hub.RotateFor`/`RotateForOps` yang mengikuti spec modul;
+> audit keamanan selesai, dan setiap modul adaptor punya tag rilis. Bucket
 > `others`/`other` siap untuk adaptor berikutnya. Lihat
 > [matriks adaptor](#matriks-adaptor).
 
@@ -35,8 +39,8 @@ mengimpor API publik upstream sebagai library.
 ├── e2e/                         # uji end-to-end dengan Hub upstream (test-only)
 ├── vault/
 │   └── v1/
-│       ├── google-secret/       # GSM (implemented: Get/Put/Version/Watch)
-│       ├── hashicorp/           # HashiCorp Vault KV v2 (implemented)
+│       ├── google-secret/       # GSM (implemented: Get/Put/Version/Watch/Pruner)
+│       ├── hashicorp/           # HashiCorp Vault KV v2 (implemented: .../Pruner)
 │       └── others/              # bucket: adaptor vault baru
 └── module/
     └── v1/
@@ -71,20 +75,31 @@ dalamnya sebagai satu direktori = satu modul.
 | `vault/v1/google-secret` | `gsm` | `Name`, `Get` | `Versioner`, `Writer`, `Watcher` (Pub/Sub), `Pruner` (destroy) | implemented |
 | `vault/v1/hashicorp` | `vault` | `Name`, `Get` | `Versioner`, `Writer`, `Pruner` (soft-delete) | implemented |
 | `vault/v1/others/<backend>` | pilih sendiri | `Name`, `Get` | sesuai backend | bucket |
-| `module/v1/jwt` | `jwt-hs256`, `jwt-hs256-verify` | `Name`, `Run` | — | implemented |
+| `module/v1/jwt` | `jwt-hs256`, `jwt-hs256-verify` | `Name`, `Run` | `SecretSpecProvider` (256-bit raw) | implemented |
 | `module/v1/other/<op>` | pilih sendiri | `Name`, `Run` | — | bucket |
 
 Catatan:
 
 - Capability hanya ditambahkan jika backend benar-benar mendukungnya. Adaptor
   read-only dua method tetap valid.
+- Module adaptor (op) boleh mendeklarasikan kebutuhan secret rotasinya lewat
+  capability opsional `SecretSpecProvider` (`SecretSpec{EntropyBits, Format}`,
+  dibaca sekali saat `RegisterOp`; deklarasi malformed ditolak fail-closed
+  dengan `ErrInvalidSecretSpec`). Rotasi memakai spec modul lewat
+  `hub.RotateFor`/`hub.RotateForOps` atau CLI `rotate --op <module>`;
+  prioritas generator: `Generator` eksplisit > `SecretSpec` modul > config
+  `rotate` CLI > `DefaultGenerator` (256-bit/base64url). Spesifikasi antar
+  modul yang konflik format gagal closed dengan `ErrSecretSpecConflict`.
 - `Rotator` tidak direncanakan untuk GSM maupun Vault KV v2: keduanya tidak
   menghasilkan nilai baru sendiri; rotasi lewat `Writer` (`hub.Rotate`).
 - `Watcher` Vault tidak direncanakan karena tidak ada push native; Hub memakai
   polling `Versioner`.
-- Integrasi Hub upstream (Rotate/Relay/Rewrap + JWT) diuji end-to-end di
+- Integrasi Hub upstream (Rotate/RotateFor/RotateForOps/Relay/Rewrap/Prune +
+  JWT) diuji end-to-end di
   modul `e2e/` memakai adaptor HashiCorp nyata dengan fake server KV v2 serta
-  module adaptor JWT.
+  module adaptor JWT. `Hub.Prune` diuji dengan `RetentionPolicy` module dan
+  wajib melindungi versi latest dari TTL; `RotateFor`/`RotateForOps` diuji
+  mengikuti `SecretSpec` modul JWT (256-bit raw).
 
 ## Rotasi & transition grace period
 
@@ -96,19 +111,33 @@ Rotasi adalah masalah inti repo adaptor ini:
   `secret.TransitionPolicy` `immediate`|`duration`, default 24 jam).
 - **Grace period:** setelah versi baru dibuat, versi lama harus tetap bisa
   dibaca lewat `Ref.Version` selama window retensi. Adaptor:
-  - tidak memutuskan retensi sendiri dan tidak menghapus versi saat
-    `Put`/`Rotate`/event; module hanya mendeklarasikan `RetentionPolicy`
-    (`KeepVersions`/`MaxAge`) lewat `Pruner.RetentionPolicy()`, lalu Hub yang
-    mengevaluasi dan menghapus lewat primitif `ListVersions`/`DeleteVersion`;
+  - tidak menghapus versi saat `Put`/`Rotate`/event; module hanya
+    mendeklarasikan `RetentionPolicy` (`KeepVersions`/`MaxAge`, nol = nonaktif)
+    lewat `Pruner.RetentionPolicy()`, lalu Hub yang mengevaluasi dan menghapus
+    lewat primitif `ListVersions`/`DeleteVersion` (dibaca sekali saat
+    `Register`; bound negatif ditolak);
+  - versi **latest** (elemen terakhir `ListVersions`) selalu dilindungi dari
+    penghapusan karena umur/TTL, bahkan bila seluruh versi sudah melewati
+    `MaxAge`; `CreatedAt` yang dilaporkan harus non-decreasing (oldest-first)
+    atau Hub fail-closed dengan `ErrInvalidVersionOrder`;
+  - pemicu retensi: setelah `Rotate`/`Relay` sukses, ticker
+    `WithPruneInterval(d)`, `hub.Prune(ctx, ref, targets...)` manual/cron, atau
+    CLI `secret-adaptor prune`;
   - melayani `Get` per versi; versi hilang → error jelas + payload `nil`
     (bukan fallback ke latest);
   - tidak punya cache internal "latest"; `Version` berubah setelah rotasi;
   - menyimpan ciphertext hasil re-seal `Rewrap` byte-identical.
-- **Retensi backend:** tidak memakai TTL native backend (`version_destroy_ttl`
-  GSM / `delete_version_after` Vault); kebijakan jumlah/umur cukup diatur sekali
-  di `Config.RetentionPolicy` masing-masing module, lalu Hub yang mengeksekusi.
-- **JWT:** rotasi kunci HMAC lewat `Writer`; verifikasi token lama selama
-  grace memakai dual-ref (`Ref` latest lalu `Ref{Version: lama}`). `VerifyOp`
+- **Retensi backend:** kebijakan jumlah/umur utama diatur di
+  `Config.RetentionPolicy` masing-masing module dan dieksekusi Hub lewat
+  `Pruner`; adaptor tidak memakai TTL native (`version_destroy_ttl` GSM /
+  `delete_version_after` Vault). Bila operator tetap memasang TTL/destruction
+  policy native, nilainya harus ≥ grace window karena itu penghapusan
+  tambahan di luar kendali Hub.
+- **JWT:** kedua op mendeklarasikan `SecretSpec` 256-bit raw (kunci HMAC
+  seukuran output SHA-256), jadi rotasi kunci HMAC lewat `Writer` bisa tanpa
+  generator eksplisit (`hub.RotateFor`/`hub.RotateForOps`/CLI `--op`);
+  verifikasi token lama selama grace memakai dual-ref (`Ref` latest lalu
+  `Ref{Version: lama}`). `VerifyOp`
   memvalidasi `exp`/`nbf` (opsional leeway, `RequireExp`, `ExpectedIssuer`,
   `ExpectedAudience`); token invalid tetap `valid:false` dengan error nil.
 
@@ -221,9 +250,13 @@ Catatan produksi:
   request; tanpa itu `Config.Token` statis dipakai sampai adaptor dibuat ulang.
 - Watcher GSM retry dengan exponential backoff saat `Receive` error dan
   memanggil `Config.OnWatchError`; polling `Versioner` tetap fallback.
-- Retensi backend (Vault `max_versions`/`delete_version_after`, GSM
-  destruction policy/TTL) dan provisioning Pub/Sub/IAM tetap tanggung jawab
-  operator; set nilainya ≥ grace window.
+- Retensi versi: module mendeklarasikan `Config.RetentionPolicy` dan adaptor
+  menyediakan `secret.Pruner`; Hub yang mengevaluasi/menghapus (versi latest
+  dilindungi dari TTL, urutan timestamp tidak valid → `ErrInvalidVersionOrder`).
+  `DeleteVersion` GSM bersifat destroy ireversibel; Vault memakai soft-delete.
+- Provisioning Pub/Sub/IAM dan TTL/destruction policy native backend
+  (`version_destroy_ttl` GSM, `max_versions`/`delete_version_after` Vault) tetap
+  tanggung jawab operator; bila dipasang, set nilainya ≥ grace window.
 
 Integration test backend asli berada di balik build tag `integration` dan
 tidak berjalan di CI default. Workflow

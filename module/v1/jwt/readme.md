@@ -37,11 +37,29 @@ Aturan:
 - Type yang diekspor: `SignOp{}`, `VerifyOp{}` (dengan field validasi
   opsional), konstanta `SignOpName` (`jwt-hs256`), `VerifyOpName`
   (`jwt-hs256-verify`), `ErrEmptyKey`.
+- Kedua op mengimplementasikan `secret.SecretSpecProvider`: `SecretSpec()`
+  mendeklarasikan kebutuhan kunci rotasi **256-bit raw**
+  (`secret.SecretSpec{EntropyBits: 256, Format: secret.SecretFormatRaw}`) —
+  ukuran kunci setara output SHA-256. Deklarasi dibaca sekali saat
+  `RegisterOp` dan divalidasi fail-closed upstream (`ErrInvalidSecretSpec`);
+  generasi material tetap monopoli Hub.
 
 ## Rotasi & grace period
 
 - Rotasi kunci HMAC dilakukan lewat `hub.Rotate` (adaptor vault sebagai
   `Writer`): nilai baru adalah kunci HMAC baru.
+- Karena kedua op mendeklarasikan `SecretSpec` 256-bit raw, rotasi tanpa
+  generator eksplisit kini bisa memakai spec modul (urutan prioritas:
+  `Generator` eksplisit > `SecretSpec` modul > `DefaultGenerator`):
+  - `hub.RotateFor(ctx, ref, jwt.SignOpName, targets...)` — kunci baru
+    256-bit raw;
+  - `hub.RotateForOps(ctx, ref, []string{jwt.SignOpName, jwt.VerifyOpName},
+    targets...)` — kedua op mendeklarasikan spec identik, jadi rekonsiliasi
+    menghasilkan kunci yang sama;
+  - CLI `secret-adaptor rotate --ref ... --op jwt-hs256`;
+  - `hub.Rotate(ctx, ref, nil, targets...)` tetap berlaku dan memakai
+    `DefaultGenerator` (base64url) — kunci lama berformat itu tetap valid
+    karena HMAC menerima kunci dengan panjang apa pun.
 - Karena satu `Execute` hanya menerima satu plaintext buffer, verifikasi token
   lama selama grace memakai pola **dual-ref**: coba verifikasi dengan `Ref`
   versi terbaru; jika gagal, coba `Ref{Version: <versi lama>}` selama versi
@@ -63,8 +81,13 @@ Aturan:
 - Grace: token dari kunci versi lama gagal dengan kunci baru lalu
   terverifikasi lewat `Ref{Version: lama}`; token baru terverifikasi dengan
   latest. Ini pola dual-ref di caller.
+- `TestSecretSpecDeclaration`: kedua op memenuhi `secret.SecretSpecProvider`,
+  mendeklarasikan `{EntropyBits: 256, Format: SecretFormatRaw}`, dan spec-nya
+  lolos aturan validasi upstream (bits > 0, kelipatan 8, format dikenal).
 - Uji end-to-end dengan Hub upstream di `e2e/` mencakup `Rotate` → event →
-  grace dual-ref → `Rewrap` dengan `TransitionPolicy` duration.
+  grace dual-ref → `Rewrap` dengan `TransitionPolicy` duration, serta
+  `RotateFor`/`RotateForOps` tanpa generator eksplisit yang menghasilkan
+  kunci 256-bit raw sesuai spec modul.
 
 ## Status TODO
 
@@ -72,3 +95,4 @@ Aturan:
 - [x] `SignOp` (`jwt-hs256`)
 - [x] `VerifyOp` (`jwt-hs256-verify`)
 - [x] conformance + vector test + fail-closed + grace dual-ref
+- [x] `SecretSpecProvider` (256-bit raw) + uji `RotateFor`/`RotateForOps` e2e

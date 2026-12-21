@@ -1,7 +1,8 @@
 # vault/v1/hashicorp — HashiCorp Vault (KV v2)
 
-Status: **implemented** — `Name`, `Get`, `Version`, `Put` lulus conformance,
-roundtrip biner, versi/grace, fail-closed, dan test konfigurasi.
+Status: **implemented** — `Name`, `Get`, `Version`, `Put`, `Pruner`
+(`RetentionPolicy`, `ListVersions`, `DeleteVersion`) lulus conformance,
+roundtrip biner, versi/grace, fail-closed, dan test konfigurasi/retensi.
 
 Adaptor vault untuk [HashiCorp Vault](https://developer.hashicorp.com/vault)
 dengan secret engine **KV v2**. Registry name: `vault`.
@@ -14,8 +15,14 @@ dengan secret engine **KV v2**. Registry name: `vault`.
 | `Get(ctx, ref)` | implemented | baca KV v2; payload envelope dikembalikan apa adanya |
 | `Version(ctx, ref)` | implemented | `data.current_version` dari endpoint metadata |
 | `Put(ctx, ref, buf)` | implemented | tulis versi baru; ciphertext dikirim apa adanya |
+| `RetentionPolicy()` | implemented | policy retensi dari `Config.RetentionPolicy` |
+| `ListVersions(ctx, ref)` | implemented | metadata versi aktif, terurut terlama→terbaru + `CreatedAt` (UTC) |
+| `DeleteVersion(ctx, ref, v)` | implemented | soft-delete KV v2 (`/delete/<key>`, body `versions`) |
 | `Watch` | tidak | Vault tidak punya push native; Hub memakai polling `Versioner` |
 | `Rotate` | tidak | KV v2 tidak menghasilkan nilai baru sendiri |
+
+`Adaptor` mengimplementasikan `secret.Adaptor`, `secret.Writer`,
+`secret.Versioner`, dan `secret.Pruner`.
 
 Error sentinel yang diekspor:
 
@@ -89,9 +96,14 @@ func New(cfg Config) (*Adaptor, error)
   `nil` (tidak fallback ke latest).
 - Retensi versi: module mendeklarasikan `Config.RetentionPolicy`
   (`KeepVersions`/`MaxAge`, nol = nonaktif) lewat `RetentionPolicy()`; adaptor
-  hanya menyediakan primitif `ListVersions`/`DeleteVersion` dan Hub yang
-  memutuskan serta mengeksekusi penghapusan (bukan `delete_version_after`
-  metadata Vault).
+  hanya menyediakan primitif `ListVersions`/`DeleteVersion` (soft-delete KV v2)
+  dan Hub yang memutuskan serta mengeksekusi penghapusan (bukan
+  `delete_version_after` metadata Vault). `ListVersions` mengabaikan versi
+  terhapus/destroyed; versi latest selalu dilindungi dari penghapusan karena
+  umur, dan timestamp yang mundur membuat Hub fail-closed
+  (`ErrInvalidVersionOrder`).
+- Bila operator tetap memasang `max_versions`/`delete_version_after` native,
+  setel ≥ grace window karena itu penghapusan tambahan di luar kendali Hub.
 - Ciphertext hasil re-seal `hub.Rewrap` disimpan byte-identical sebagai versi
   baru di field `value` (base64).
 
@@ -116,12 +128,19 @@ func New(cfg Config) (*Adaptor, error)
     go test -tags integration -run TestIntegrationVaultKVv2 ./...
   ```
 
+- Retensi (`TestPrunerListAndDelete`, `TestRetentionPolicyConfig`):
+  `ListVersions` terurut terlama→terbaru dengan `CreatedAt`, versi yang
+  di-soft-delete/destroyed tidak ter-list, pinned read gagal `ErrNotFound` +
+  payload nil, delete versi tak dikenal gagal tanpa efek samping, dan policy
+  dari `Config` diteruskan apa adanya.
 - Uji end-to-end Hub upstream (`e2e/`) memakai adaptor ini bersama fake server
-  KV v2 untuk `Rotate`/`Relay`/`Rewrap` + grace period.
+  KV v2 untuk `Rotate`/`Relay`/`Rewrap` + grace period, dan `Hub.Prune`
+  (`TestEndToEndHubPruneProtectsLatest`: latest dilindungi dari TTL `MaxAge`).
 
 ## Status TODO
 
 - [x] `go.mod` + SDK `github.com/hashicorp/vault/api`
 - [x] implementasi `Name`/`Get`
 - [x] `Versioner` + `Writer`
+- [x] `Pruner` (retensi per module)
 - [x] conformance test + test rotasi/grace + fail-closed

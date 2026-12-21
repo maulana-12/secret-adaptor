@@ -1,8 +1,8 @@
 # vault/v1/google-secret — Google Secret Manager
 
 Status: **implemented** — `Name`, `Get`, `Version`, `Put`, `Watch` (Pub/Sub),
-test conformance/grace/watcher, dan integration test (`//go:build integration`)
-sudah ada.
+`Pruner` (list/destroy versi), test conformance/grace/watcher/retensi, dan
+integration test (`//go:build integration`) sudah ada.
 
 Adaptor vault untuk
 [Google Secret Manager](https://cloud.google.com/secret-manager).
@@ -17,10 +17,13 @@ Registry name: `gsm`, package Go `gsm`.
 | `Version(ctx, ref)` | selesai | `GetSecretVersion`; mengembalikan nomor versi terbaru (atau versi eksplisit) |
 | `Put(ctx, ref, buf)` | selesai | `AddSecretVersion`; auto-create secret bila belum ada; ciphertext dikirim apa adanya |
 | `Watch(ctx, ref)` | selesai | Pub/Sub `SECRET_VERSION_ADD` → `secret.Event{Reason: EventNotify}` metadata-only |
+| `RetentionPolicy()` | selesai | policy retensi dari `Config.RetentionPolicy` |
+| `ListVersions(ctx, ref)` | selesai | versi non-DESTROYED, terurut terlama→terbaru + `CreatedAt` |
+| `DeleteVersion(ctx, ref, v)` | selesai | destroy versi (ireversibel, semantik GSM) |
 | `Rotate` | tidak | GSM tidak menghasilkan nilai baru sendiri |
 
 `Adaptor` mengimplementasikan `secret.Adaptor`, `secret.Writer`,
-`secret.Versioner`, dan `secret.Watcher`.
+`secret.Versioner`, `secret.Watcher`, dan `secret.Pruner`.
 
 ## Pemetaan
 
@@ -36,9 +39,11 @@ Registry name: `gsm`, package Go `gsm`.
 - `Put` mengirim byte envelope apa adanya ke `AddSecretVersion`; SDK yang
   meng-encode ke base64 di wire JSON.
 - `Version` mengembalikan nomor versi (`1`, `2`, ...) dari nama resource
-  backend; `ErrVersionDestroyed` bila versi dalam state `DESTROYED`.
-- Secret belum ada saat `Put` → `CreateSecret` (replication automatic), lalu
-  retry `AddSecretVersion`. `AlreadyExists` ditoleransi untuk race.
+  backend; `ErrVersionDestroyed` bila state `DESTROYED`, `ErrVersionDisabled`
+  bila state `DISABLED`.
+- Secret belum ada saat `Put` → `CreateSecret` (replication dari
+  `Config.Replication`, default automatic), lalu retry `AddSecretVersion`.
+  `AlreadyExists` ditoleransi untuk race.
 
 ## Rotasi & grace period
 
@@ -51,9 +56,11 @@ Registry name: `gsm`, package Go `gsm`.
   (tidak fallback ke latest).
 - Retensi versi: module mendeklarasikan `Config.RetentionPolicy`
   (`KeepVersions`/`MaxAge`, nol = nonaktif) lewat `RetentionPolicy()`; adaptor
-  hanya menyediakan primitif `ListVersions`/`DeleteVersion` dan Hub yang
-  memutuskan serta mengeksekusi penghapusan. Adaptor tidak memakai
-  `version_destroy_ttl` GSM.
+  hanya menyediakan primitif `ListVersions`/`DeleteVersion` (destroy GSM) dan
+  Hub yang memutuskan serta mengeksekusi penghapusan. Versi latest selalu
+  dilindungi dari penghapusan karena umur; urutan `ListVersions` yang tidak
+  valid membuat Hub fail-closed (`ErrInvalidVersionOrder`). Adaptor tidak
+  memakai `version_destroy_ttl` GSM.
 - Ciphertext hasil re-seal `hub.Rewrap` disimpan byte-identical sebagai versi
   baru.
 
@@ -62,11 +69,13 @@ Registry name: `gsm`, package Go `gsm`.
 ```go
 type Config struct {
     ProjectID       string
-    Client          Client               // interface; *secretmanager.Client memenuhinya
+    Client          Client                 // interface; *secretmanager.Client memenuhinya
+    Retention       VersionRetention       // opsional; subset Pruner (default: client/SDK)
     RetentionPolicy secret.RetentionPolicy // opsional; policy retensi versi yang dideklarasikan module
-    Subscription    string               // opsional; ID pendek atau projects/<p>/subscriptions/<id>
-    Receiver        NotificationReceiver // opsional untuk test (default: Pub/Sub v2 client)
-    OnWatchError    func(error)          // opsional: observability hook saat receive error
+    Subscription    string                 // opsional; ID pendek atau projects/<p>/subscriptions/<id>
+    Receiver        NotificationReceiver   // opsional untuk test (default: Pub/Sub v2 client)
+    Replication     *secretmanagerpb.Replication // opsional; nil = automatic
+    OnWatchError    func(error)            // opsional: observability hook saat receive error
 }
 
 func New(ctx context.Context, cfg Config) (*Adaptor, error)
@@ -77,6 +86,9 @@ func SecretID(key string) (string, error)
   Default Credentials; bila `Subscription` diisi dan `Receiver` nil, `New` juga
   membuat `*pubsub.Client` (v2) dengan ADC. Panggil `Close()` saat shutdown;
   client yang di-inject tidak ditutup.
+- `Replication` dipakai saat `Put` auto-create secret yang belum ada. Nil
+  berarti automatic replication; isi dengan replication user-managed/CMEK
+  bila kebijakan project mensyaratkannya (nilai tidak dimutasi adaptor).
 - `Subscription` menerima ID pendek (project = `ProjectID`) atau resource name
   penuh `projects/<project>/subscriptions/<id>` (boleh beda project). Format
   lain ditolak dengan `ErrInvalidSubscription`.
@@ -114,8 +126,13 @@ func SecretID(key string) (string, error)
   `NotFound` + payload `nil`, `Version` berubah setelah rotasi, buffer
   destroyed, `ctx` batal, dan akses konkuren (`-race`).
 - Rotasi & grace: versi lama tetap terbaca setelah `Put` versi baru; versi
-  destroyed → `ErrNotFound` + payload `nil`; `Put` tidak men-destroy versi;
-  ciphertext re-seal roundtrip byte-identical.
+  destroyed → `ErrNotFound` + payload `nil`; `Version` menolak state
+  `DESTROYED`/`DISABLED`; `Put` tidak men-destroy versi; ciphertext re-seal
+  roundtrip byte-identical; default vs custom CMEK replication teruji.
+- Retensi (`TestPrunerListAndDelete`, `TestRetentionPolicyConfig`,
+  `TestConformance`): list terurut terlama→terbaru dengan `CreatedAt`,
+  destroy versi terhapus dari list, pinned read gagal, dan policy dari
+  `Config` diteruskan apa adanya.
 - Test watcher: event metadata-only untuk secret yang cocok, filter secret/event
   lain, old/new version, shared receive/fan-out, `stop` idempoten, `ctx` batal,
   retry setelah error `Receive` + hook `OnWatchError`, dan mode idle saat

@@ -89,6 +89,33 @@ func TestNames(t *testing.T) {
 	}
 }
 
+func TestSecretSpecDeclaration(t *testing.T) {
+	// Both ops must implement the optional SecretSpecProvider capability so
+	// hub.RotateFor/RotateForOps and the CLI rotate --op know the key shape.
+	var _ secret.SecretSpecProvider = SignOp{}
+	var _ secret.SecretSpecProvider = VerifyOp{}
+
+	want := secret.SecretSpec{EntropyBits: hmacKeyBits, Format: secret.SecretFormatRaw}
+	if got := (SignOp{}).SecretSpec(); got != want {
+		t.Fatalf("SignOp.SecretSpec = %+v, want %+v", got, want)
+	}
+	if got := (VerifyOp{}).SecretSpec(); got != want {
+		t.Fatalf("VerifyOp.SecretSpec = %+v, want %+v", got, want)
+	}
+
+	// Mirror the upstream fail-closed validation so a malformed declaration
+	// is caught here even before RegisterOp rejects it.
+	spec := (SignOp{}).SecretSpec()
+	if spec.EntropyBits <= 0 || spec.EntropyBits%8 != 0 {
+		t.Fatalf("EntropyBits = %d, want a positive multiple of 8", spec.EntropyBits)
+	}
+	switch spec.Format {
+	case secret.SecretFormatRaw, secret.SecretFormatHex, secret.SecretFormatBase64URL:
+	default:
+		t.Fatalf("Format = %q, want a known secret.SecretFormat", spec.Format)
+	}
+}
+
 func TestSignKnownVector(t *testing.T) {
 	token := sign(t, knownKey(), []byte(knownPayload))
 	if string(token) != knownToken {

@@ -42,6 +42,7 @@ type fakeClient struct {
 	accessCalls []string
 	addCalls    int
 	createCalls int
+	replication *secretmanagerpb.Replication
 }
 
 func newFakeClient(project string) *fakeClient {
@@ -121,8 +122,11 @@ func (f *fakeClient) AccessSecretVersion(ctx context.Context, req *secretmanager
 	if err != nil {
 		return nil, err
 	}
-	if ver.state == secretmanagerpb.SecretVersion_DESTROYED {
+	switch ver.state {
+	case secretmanagerpb.SecretVersion_DESTROYED:
 		return nil, status.Error(codes.NotFound, "secret version destroyed")
+	case secretmanagerpb.SecretVersion_DISABLED:
+		return nil, status.Error(codes.FailedPrecondition, "secret version disabled")
 	}
 	payload := append([]byte(nil), ver.payload...)
 	if payload == nil {
@@ -208,6 +212,7 @@ func (f *fakeClient) CreateSecret(ctx context.Context, req *secretmanagerpb.Crea
 	if _, exists := f.secrets[req.GetSecretId()]; exists {
 		return nil, status.Error(codes.AlreadyExists, "secret already exists")
 	}
+	f.replication = req.GetSecret().GetReplication()
 	f.secrets[req.GetSecretId()] = &fakeSecret{}
 	return &secretmanagerpb.Secret{
 		Name: fmt.Sprintf("projects/%s/secrets/%s", project, req.GetSecretId()),
@@ -215,11 +220,19 @@ func (f *fakeClient) CreateSecret(ctx context.Context, req *secretmanagerpb.Crea
 }
 
 func (f *fakeClient) destroy(key, version string) {
+	f.setState(key, version, secretmanagerpb.SecretVersion_DESTROYED)
+}
+
+func (f *fakeClient) disable(key, version string) {
+	f.setState(key, version, secretmanagerpb.SecretVersion_DISABLED)
+}
+
+func (f *fakeClient) setState(key, version string, state secretmanagerpb.SecretVersion_State) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	n, _ := strconv.Atoi(version)
 	if sec, ok := f.secrets[key]; ok && n >= 1 && n <= len(sec.versions) {
-		sec.versions[n-1].state = secretmanagerpb.SecretVersion_DESTROYED
+		sec.versions[n-1].state = state
 	}
 }
 
@@ -589,6 +602,66 @@ func TestGracePeriodAndDestroyedVersion(t *testing.T) {
 	}
 	if _, err := a.Version(context.Background(), secret.Ref{Adaptor: "gsm", Key: "grace-key", Version: "1"}); !errors.Is(err, ErrVersionDestroyed) {
 		t.Fatalf("Version destroyed = %v, want ErrVersionDestroyed", err)
+	}
+}
+
+func TestVersionRejectsDisabledVersion(t *testing.T) {
+	a, fc := newTestAdaptor(t)
+	ref := secret.Ref{Adaptor: "gsm", Key: "disabled-key"}
+	put(t, a, ref, []byte("v1"))
+	fc.disable("disabled-key", "1")
+	if _, err := a.Version(context.Background(), secret.Ref{Adaptor: "gsm", Key: "disabled-key", Version: "1"}); !errors.Is(err, ErrVersionDisabled) {
+		t.Fatalf("Version disabled = %v, want ErrVersionDisabled", err)
+	}
+	if _, err := a.Get(context.Background(), secret.Ref{Adaptor: "gsm", Key: "disabled-key", Version: "1"}); err == nil {
+		t.Fatal("Get disabled version succeeded, want backend error")
+	}
+}
+
+func TestPutUsesConfiguredReplication(t *testing.T) {
+	fc := newFakeClient("test-project")
+	a, err := New(context.Background(), Config{ProjectID: "test-project", Client: fc})
+	if err != nil {
+		t.Fatalf("New default: %v", err)
+	}
+	put(t, a, secret.Ref{Adaptor: "gsm", Key: "auto-repl"}, []byte("v1"))
+	fc.mu.Lock()
+	got := fc.replication
+	fc.mu.Unlock()
+	if got.GetAutomatic() == nil {
+		t.Fatalf("default replication = %v, want automatic", got)
+	}
+
+	custom := &secretmanagerpb.Replication{
+		Replication: &secretmanagerpb.Replication_UserManaged_{
+			UserManaged: &secretmanagerpb.Replication_UserManaged{
+				Replicas: []*secretmanagerpb.Replication_UserManaged_Replica{{
+					Location: "asia-southeast1",
+					CustomerManagedEncryption: &secretmanagerpb.CustomerManagedEncryption{
+						KmsKeyName: "projects/p/locations/asia-southeast1/keyRings/r/cryptoKeys/k",
+					},
+				}},
+			},
+		},
+	}
+	fc2 := newFakeClient("test-project")
+	a2, err := New(context.Background(), Config{
+		ProjectID:   "test-project",
+		Client:      fc2,
+		Replication: custom,
+	})
+	if err != nil {
+		t.Fatalf("New custom: %v", err)
+	}
+	put(t, a2, secret.Ref{Adaptor: "gsm", Key: "cmek-repl"}, []byte("v1"))
+	fc2.mu.Lock()
+	gotCustom := fc2.replication
+	fc2.mu.Unlock()
+	if gotCustom.GetUserManaged().GetReplicas()[0].GetLocation() != "asia-southeast1" {
+		t.Fatalf("custom replication = %v", gotCustom)
+	}
+	if gotCustom.GetUserManaged().GetReplicas()[0].GetCustomerManagedEncryption().GetKmsKeyName() == "" {
+		t.Fatal("custom replication did not keep CMEK config")
 	}
 }
 
