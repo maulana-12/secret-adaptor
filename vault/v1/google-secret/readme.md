@@ -104,7 +104,7 @@ func SecretID(key string) (string, error)
   `ErrNotFound` + payload `nil`; `Put`/`Rotate` tidak men-destroy versi;
   ciphertext re-seal roundtrip byte-identical; default vs custom CMEK
   replication teruji.
-- Retensi (`TestPrunerListAndDelete`, `TestVersionStoreTracksRotations`,
+- Retensi (`TestVersionStoreListAndDelete`, `TestVersionStoreTracksRotations`,
   `TestConformance`): list terurut terlama→terbaru dengan `CreatedAt`, destroy
   versi terhapus dari list, pinned read gagal, dan key absen mengembalikan
   `nil` slice + `ErrNotFound`.

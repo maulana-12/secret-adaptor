@@ -123,10 +123,10 @@ func TestIntegrationVaultKVv2(t *testing.T) {
 	}
 }
 
-// TestIntegrationPruner exercises the VersionStore capability against a real
+// TestIntegrationVersionStore exercises the VersionStore capability against a real
 // Vault KV v2 mount: listing must be oldest-first, soft-deleted versions must
 // vanish from the listing and fail pinned reads.
-func TestIntegrationPruner(t *testing.T) {
+func TestIntegrationVersionStore(t *testing.T) {
 	address := os.Getenv("VAULT_ADDR")
 	token := os.Getenv("VAULT_TOKEN")
 	if address == "" || token == "" {

@@ -107,10 +107,10 @@ func TestIntegrationGSM(t *testing.T) {
 	}
 }
 
-// TestIntegrationPruner exercises the VersionStore capability against real
+// TestIntegrationVersionStore exercises the VersionStore capability against real
 // Secret Manager: listing must be oldest-first and a destroyed version must
 // vanish from the listing and fail pinned reads.
-func TestIntegrationPruner(t *testing.T) {
+func TestIntegrationVersionStore(t *testing.T) {
 	project := os.Getenv("GOOGLE_CLOUD_PROJECT")
 	if project == "" {
 		t.Skip("GOOGLE_CLOUD_PROJECT not set")

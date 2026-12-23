@@ -373,7 +373,7 @@ func TestConformance(t *testing.T) {
 	adaptortest.Conformance(t, a)
 }
 
-func TestPrunerListAndDelete(t *testing.T) {
+func TestVersionStoreListAndDelete(t *testing.T) {
 	a, _ := newTestAdaptor(t)
 	ctx := context.Background()
 	ref := secret.Ref{Adaptor: a.Name(), Key: "db/password"}

@@ -418,7 +418,7 @@ func rotatePayload(t *testing.T, a *Adaptor, ref secret.Ref, payload []byte) str
 	return version
 }
 
-func TestPrunerListAndDelete(t *testing.T) {
+func TestVersionStoreListAndDelete(t *testing.T) {
 	f, srv := newFakeVault(t)
 	a := newAdaptor(t, srv)
 	ctx := context.Background()

@@ -128,7 +128,7 @@ func New(cfg Config) (*Adaptor, error)
     go test -tags integration -run TestIntegrationVaultKVv2 ./...
   ```
 
-- Retensi (`TestPrunerListAndDelete`): `ListVersions` terurut terlama→terbaru
+- Retensi (`TestVersionStoreListAndDelete`): `ListVersions` terurut terlama→terbaru
   dengan `CreatedAt`, versi yang di-soft-delete/destroyed tidak ter-list,
   pinned read gagal `ErrNotFound` + payload nil, delete versi tak dikenal gagal
   tanpa efek samping, dan key absen mengembalikan `nil` slice + `ErrNotFound`.
