@@ -108,6 +108,310 @@ Catatan:
   JWT) diuji end-to-end di modul `e2e/` memakai adaptor HashiCorp nyata dengan
   fake server KV v2 serta module adaptor JWT.
 
+## Cara pakai
+
+Contoh di bawah memakai API publik upstream `v0.2.0`. Pola yang sama dipakai
+di `e2e/e2e_test.go` (dengan fake server Vault dan kunci sementara).
+
+### 1. Vault adaptor tersedia
+
+Vault adaptor hanya memindahkan **ciphertext opaque** (envelope `spa1` yang
+dibuat Hub). Jangan memanggil `Put`/`Rotate` langsung dengan plaintext di
+produksi.
+
+#### HashiCorp Vault (KV v2, registry `vault`)
+
+```go
+import (
+    "context"
+
+    "github.com/maulana-12/secret-adaptor/vault/v1/hashicorp"
+    "github.com/maulana-12/secret-plugable-adaptor/secret"
+)
+
+func newVaultHub(ctx context.Context) (*secret.Hub, *hashicorp.Adaptor, error) {
+    // Address/Token wajib diisi eksplisit; adaptor tidak membaca env diam-diam.
+    v, err := hashicorp.New(hashicorp.Config{
+        Address: "https://vault.example.internal:8200",
+        Token:   os.Getenv("VAULT_TOKEN"), // atau TokenFunc untuk token short-lived
+        Mount:   "secret",                 // default "secret" bila kosong
+    })
+    if err != nil {
+        return nil, nil, err
+    }
+
+    // File kunci envelope 32 byte, mode 0600.
+    kp, err := secret.NewFileKeyProvider("k1", "/etc/app/master.key")
+    if err != nil {
+        return nil, nil, err
+    }
+    hub, err := secret.New(secret.WithKeyProvider(kp))
+    if err != nil {
+        return nil, nil, err
+    }
+    if err := hub.Register(v); err != nil {
+        return nil, nil, err
+    }
+    if err := hub.SetDefault(hashicorp.RegistryName); err != nil {
+        return nil, nil, err
+    }
+    return hub, v, nil
+}
+```
+
+Pemakaian langsung adaptor (mis. inspeksi ciphertext, migrasi, test):
+
+```go
+ref := secret.Ref{Adaptor: hashicorp.RegistryName, Key: "service/jwt-key"}
+
+// Put: inisialisasi awal (ciphertext opaque, bukan plaintext).
+buf, err := secret.NewBuffer(ciphertext)
+if err != nil {
+    return err
+}
+defer func() { _ = buf.Destroy() }()
+if err := v.Put(ctx, ref, buf); err != nil {
+    return err
+}
+
+// Rotate: tulis versi baru, kembalikan ID versi ("2", ...); versi lama tetap ada.
+buf2, err := secret.NewBuffer(newCiphertext)
+if err != nil {
+    return err
+}
+defer func() { _ = buf2.Destroy() }()
+newVersion, err := v.Rotate(ctx, ref, buf2)
+if err != nil {
+    return err
+}
+
+// Get latest atau versi tertentu selama grace period.
+latest, err := v.Get(ctx, ref) // []byte
+oldRef := ref
+oldRef.Version = "1"
+old, err := v.Get(ctx, oldRef)
+if errors.Is(err, hashicorp.ErrNotFound) { // juga errors.Is(err, secret.ErrSecretNotFound)
+    // versi sudah dihapus/destroyed
+}
+
+// VersionStore (opsional): daftar versi terlama→terbaru dan hapus versi lama.
+versions, err := v.ListVersions(ctx, ref)
+if err != nil {
+    return err
+}
+if err := v.DeleteVersion(ctx, ref, versions[0].ID); err != nil { // soft-delete KV v2
+    return err
+}
+```
+
+#### Google Secret Manager (registry `gsm`)
+
+```go
+import (
+    "context"
+
+    "github.com/maulana-12/secret-adaptor/vault/v1/google-secret"
+    "github.com/maulana-12/secret-plugable-adaptor/secret"
+)
+
+func newGSMHub(ctx context.Context) (*secret.Hub, error) {
+    // Client nil → ADC. Replication nil → automatic; set eksplisit bila
+    // project mewajibkan user-managed/CMEK.
+    g, err := gsm.New(ctx, gsm.Config{
+        ProjectID: "my-gcp-project",
+    })
+    if err != nil {
+        return nil, err
+    }
+    // Penting: tutup client saat shutdown.
+    // defer g.Close()
+
+    kp, err := secret.NewFileKeyProvider("k1", "/etc/app/master.key")
+    if err != nil {
+        return nil, err
+    }
+    hub, err := secret.New(secret.WithKeyProvider(kp))
+    if err != nil {
+        return nil, err
+    }
+    if err := hub.Register(g); err != nil {
+        return nil, err
+    }
+    if err := hub.SetDefault(gsm.RegistryName); err != nil {
+        return nil, err
+    }
+    return hub, nil
+}
+```
+
+Kontrak `Get`/`Put`/`Rotate`/`ListVersions`/`DeleteVersion` sama dengan
+HashiCorp; bedanya `DeleteVersion` GSM bersifat **destroy ireversibel**.
+`ref.Key` yang bukan secret ID valid (mis. mengandung `/`) dipetakan otomatis
+oleh `gsm.SecretID(key)`.
+
+### 2. Module adaptor tersedia
+
+Contoh lengkap JWT HS256 (registry `jwt-hs256` untuk sign dan
+`jwt-hs256-verify` untuk verify).
+
+#### Menandatangani JWT (`jwt-hs256`)
+
+```go
+import (
+    "context"
+
+    "github.com/maulana-12/secret-adaptor/module/v1/jwt"
+    "github.com/maulana-12/secret-adaptor/vault/v1/hashicorp"
+    "github.com/maulana-12/secret-plugable-adaptor/secret"
+)
+
+func signExample(ctx context.Context) ([]byte, error) {
+    // hub & vault adaptor sudah didaftarkan seperti contoh di atas.
+    signHub, err := secret.New(secret.WithKeyProvider(kp))
+    if err != nil {
+        return nil, err
+    }
+    defer func() { _ = signHub.Close() }()
+    if err := signHub.Register(v); err != nil {
+        return nil, err
+    }
+    if err := signHub.SetDefault(hashicorp.RegistryName); err != nil {
+        return nil, err
+    }
+
+    signRunner, err := signHub.RegisterOp(jwt.SignOp{})
+    if err != nil {
+        return nil, err
+    }
+
+    // Rotasi pertama = inisialisasi kunci HMAC 256-bit raw sesuai SecretSpec
+    // module. Tanpa generator eksplisit; Hub yang generate & men-seal.
+    if err := signHub.RotateFor(ctx, jwt.SignOpName, hashicorp.RegistryName); err != nil {
+        return nil, err
+    }
+
+    claims := []byte(`{"sub":"user-123","iss":"my-issuer","aud":"my-api","exp":1893456000}`)
+    call := secret.NewOpCall(ctx, claims)
+    if err := signRunner.Exec(call); err != nil {
+        return nil, err
+    }
+
+    var (
+        res    secret.OpResult
+        callErr error
+    )
+    call.WatchResult(func(r secret.OpResult, err error) {
+        res, callErr = r, err
+    })
+    if callErr != nil {
+        return nil, callErr
+    }
+    return res.Out, nil // compact JWT header.payload.signature
+}
+```
+
+#### Memverifikasi JWT (`jwt-hs256-verify`)
+
+`SignOp` dan `VerifyOp` berbagi `Ref` (`jwt.DefaultRefKey`), sedangkan satu
+Hub menolak dua module dengan `Ref` sama (`ErrDuplicateModuleRef`). Karena itu
+verify dijalankan di **Hub terpisah** yang menunjuk vault dan `KeyProvider`
+yang sama:
+
+```go
+func verifyExample(ctx context.Context, token []byte) ([]byte, error) {
+    verifyHub, err := secret.New(
+        secret.WithKeyProvider(kp),
+        secret.WithCache(0, 0), // selalu baca versi terbaru dari vault
+    )
+    if err != nil {
+        return nil, err
+    }
+    defer func() { _ = verifyHub.Close() }()
+    if err := verifyHub.Register(v); err != nil {
+        return nil, err
+    }
+    if err := verifyHub.SetDefault(hashicorp.RegistryName); err != nil {
+        return nil, err
+    }
+
+    verifyRunner, err := verifyHub.RegisterOp(jwt.VerifyOp{
+        Leeway:           time.Minute,
+        ExpectedIssuer:   "my-issuer",
+        ExpectedAudience: "my-api",
+        RequireExp:       true,
+    })
+    if err != nil {
+        return nil, err
+    }
+
+    call := secret.NewOpCall(ctx, token)
+    if err := verifyRunner.Exec(call); err != nil {
+        return nil, err
+    }
+    var (
+        res     secret.OpResult
+        callErr error
+    )
+    call.WatchResult(func(r secret.OpResult, err error) {
+        res, callErr = r, err
+    })
+    if callErr != nil {
+        return nil, callErr
+    }
+    // Token invalid TIDAK mengembalikan error: res.Out berisi
+    // {"valid":false,"reason":"..."}. Token valid berisi payload JSON klaim.
+    return res.Out, nil
+}
+```
+
+#### Rotasi kunci JWT & verifikasi token lama (grace)
+
+```go
+// Rotasi manual: versi baru dibuat, versi lama tidak dihapus.
+// Event metadata-only bisa diamati lewat Subscribe.
+ref := secret.Ref{Adaptor: hashicorp.RegistryName, Key: jwt.DefaultRefKey}
+unsub := signHub.Subscribe(ref, func(ev secret.Event) {
+    log.Printf("rotasi %s: %s -> %s (%s)", ev.Ref.Key, ev.OldVersion, ev.NewVersion, ev.Reason)
+})
+defer unsub()
+if err := signHub.RotateFor(ctx, jwt.SignOpName, hashicorp.RegistryName); err != nil {
+    return err
+}
+```
+
+Token yang ditandatangani dengan kunci versi lama akan gagal dengan kunci
+terbaru (`valid:false`); selama window grace, verifikasi ulang dengan `Ref`
+berpin versi lama memakai wrapper kecil di Hub terpisah:
+
+```go
+type pinnedVerify struct {
+    jwt.VerifyOp
+    version string
+}
+
+func (p pinnedVerify) Name() string { return "jwt-hs256-verify-v" + p.version }
+func (p pinnedVerify) Ref() secret.Ref {
+    return secret.Ref{Key: jwt.DefaultRefKey, Version: p.version}
+}
+
+pinnedRunner, err := verifyHub.RegisterOp(pinnedVerify{jwt.VerifyOp{}, "1"})
+// lalu jalankan OpCall/WatchResult seperti verifyExample.
+```
+
+Rotasi otomatis berbasis TTL module dan retensi versi dijalankan Hub:
+
+```go
+// Module JWT mendeklarasikan Lifecycle{MaxKeep: 2, TTL: 24h, GraceTTL: 1h}.
+// RotateNotify: Put bila belum ada / Rotate bila latest melewati TTL,
+// lalu menerapkan MaxKeep/GraceTTL lewat VersionStore vault.
+if err := signHub.RotateNotify(ctx); err != nil {
+    return err
+}
+
+// Prune manual/cron untuk satu ref; versi latest selalu dilindungi.
+deleted, err := signHub.Prune(ctx, ref)
+```
+
 ## Rotasi & transition grace period
 
 Rotasi adalah masalah inti repo adaptor ini:
