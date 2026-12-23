@@ -159,8 +159,8 @@ ini untuk pengembangan lokal:
 | E2E (test-only) | `github.com/maulana-12/secret-adaptor/e2e` |
 
 Rilis per modul memakai tag berprefiks path (mis.
-`vault/v1/google-secret/v0.1.1`, `vault/v1/hashicorp/v0.1.1`,
-`module/v1/jwt/v0.1.1`). Modul `e2e` test-only tidak dirilis sebagai library.
+`vault/v1/google-secret/v0.2.0`, `vault/v1/hashicorp/v0.2.0`,
+`module/v1/jwt/v0.2.0`). Modul `e2e` test-only tidak dirilis sebagai library.
 
 Adaptor baru di bucket mendapat module path mengikuti path-nya, mis.
 `github.com/maulana-12/secret-adaptor/vault/v1/others/<backend>`.
