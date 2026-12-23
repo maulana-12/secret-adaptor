@@ -116,8 +116,14 @@ di `e2e/e2e_test.go` (dengan fake server Vault dan kunci sementara).
 ### 1. Vault adaptor tersedia
 
 Vault adaptor hanya memindahkan **ciphertext opaque** (envelope `spa1` yang
-dibuat Hub). Jangan memanggil `Put`/`Rotate` langsung dengan plaintext di
-produksi.
+dibuat Hub).
+
+> **BE tidak memanggil adaptor langsung.** Adaptor hanya di-`Register` ke Hub
+> di composition root; setelah itu Hub yang memanggil `Get`/`Put`/`Rotate`
+> secara internal. Jangan mengekspos variabel adaptor (`*hashicorp.Adaptor` /
+> `*gsm.Adaptor`) ke handler BE. BE melakukan provisioning lewat
+> `hub.Rotate`/`hub.RotateFor` dan memakai secret lewat module adaptor
+> (`OpRunner`), bukan lewat `Adaptor.Get`.
 
 #### HashiCorp Vault (KV v2, registry `vault`)
 
@@ -129,7 +135,8 @@ import (
     "github.com/maulana-12/secret-plugable-adaptor/secret"
 )
 
-func newVaultHub(ctx context.Context) (*secret.Hub, *hashicorp.Adaptor, error) {
+// Dipanggil di composition root, bukan di handler BE.
+func newVaultHub(ctx context.Context) (*secret.Hub, error) {
     // Address/Token wajib diisi eksplisit; adaptor tidak membaca env diam-diam.
     v, err := hashicorp.New(hashicorp.Config{
         Address: "https://vault.example.internal:8200",
@@ -137,72 +144,60 @@ func newVaultHub(ctx context.Context) (*secret.Hub, *hashicorp.Adaptor, error) {
         Mount:   "secret",                 // default "secret" bila kosong
     })
     if err != nil {
-        return nil, nil, err
+        return nil, err
     }
 
     // File kunci envelope 32 byte, mode 0600.
     kp, err := secret.NewFileKeyProvider("k1", "/etc/app/master.key")
     if err != nil {
-        return nil, nil, err
+        return nil, err
     }
     hub, err := secret.New(secret.WithKeyProvider(kp))
     if err != nil {
-        return nil, nil, err
+        return nil, err
     }
     if err := hub.Register(v); err != nil {
-        return nil, nil, err
+        return nil, err
     }
     if err := hub.SetDefault(hashicorp.RegistryName); err != nil {
-        return nil, nil, err
+        return nil, err
     }
-    return hub, v, nil
+    return hub, nil // adaptor `v` tidak pernah dikembalikan ke BE
 }
 ```
 
-Pemakaian langsung adaptor (mis. inspeksi ciphertext, migrasi, test):
+Alur BE untuk vault (tanpa menyentuh adaptor):
 
 ```go
-ref := secret.Ref{Adaptor: hashicorp.RegistryName, Key: "service/jwt-key"}
+ref := secret.Ref{Adaptor: hashicorp.RegistryName, Key: "service/api-key"}
 
-// Put: inisialisasi awal (ciphertext opaque, bukan plaintext).
-buf, err := secret.NewBuffer(ciphertext)
-if err != nil {
-    return err
-}
-defer func() { _ = buf.Destroy() }()
-if err := v.Put(ctx, ref, buf); err != nil {
+// Provisioning/rotasi awal: Hub generate plaintext, seal jadi envelope spa1,
+// lalu memanggil Adaptor.Put/Rotate secara internal.
+// Untuk secret milik module (mis. JWT), gunakan hub.RotateFor(ctx, opName, target).
+if err := hub.Rotate(ctx, ref, secret.DefaultGenerator(), hashicorp.RegistryName); err != nil {
     return err
 }
 
-// Rotate: tulis versi baru, kembalikan ID versi ("2", ...); versi lama tetap ada.
-buf2, err := secret.NewBuffer(newCiphertext)
-if err != nil {
-    return err
-}
-defer func() { _ = buf2.Destroy() }()
-newVersion, err := v.Rotate(ctx, ref, buf2)
-if err != nil {
+// Rotasi berikutnya: versi baru ditulis, versi lama tetap ada untuk grace.
+if err := hub.Rotate(ctx, ref, secret.DefaultGenerator(), hashicorp.RegistryName); err != nil {
     return err
 }
 
-// Get latest atau versi tertentu selama grace period.
-latest, err := v.Get(ctx, ref) // []byte
-oldRef := ref
-oldRef.Version = "1"
-old, err := v.Get(ctx, oldRef)
-if errors.Is(err, hashicorp.ErrNotFound) { // juga errors.Is(err, secret.ErrSecretNotFound)
-    // versi sudah dihapus/destroyed
-}
-
-// VersionStore (opsional): daftar versi terlama→terbaru dan hapus versi lama.
-versions, err := v.ListVersions(ctx, ref)
-if err != nil {
-    return err
-}
-if err := v.DeleteVersion(ctx, ref, versions[0].ID); err != nil { // soft-delete KV v2
-    return err
-}
+// Membaca/memakai nilai: hanya lewat module adaptor (OpRunner). Tidak ada
+// hub.Get yang mengembalikan plaintext/ciphertext mentah ke BE.
+// Selain itu BE hanya memakai operasi tingkat Hub:
+//   hub.Prune(ctx, ref)      // hapus versi lama sesuai LifecyclePolicy module
+//   hub.Relay(ctx, from, to) // salin ciphertext antar-backend
+//   hub.Rewrap(ctx, ref, opts) // rotasi kunci envelope
 ```
+
+Informasi kontrak adaptor (bukan API untuk BE): `Get` membaca payload envelope
+`[]byte` apa adanya; `Get`/`ListVersions` untuk key absen mengembalikan error
+yang membungkus `secret.ErrSecretNotFound` + payload `nil`; `Rotate`
+mengembalikan ID versi baru string non-empty; `DeleteVersion` adalah
+soft-delete untuk Vault dan destroy ireversibel untuk GSM. Semua method ini
+dipanggil Hub; pemanggilan langsung hanya untuk tooling operator/admin,
+migrasi, atau test di luar proses BE.
 
 #### Google Secret Manager (registry `gsm`)
 
@@ -214,40 +209,39 @@ import (
     "github.com/maulana-12/secret-plugable-adaptor/secret"
 )
 
-func newGSMHub(ctx context.Context) (*secret.Hub, error) {
+func newGSMHub(ctx context.Context) (*secret.Hub, func() error, error) {
     // Client nil → ADC. Replication nil → automatic; set eksplisit bila
     // project mewajibkan user-managed/CMEK.
     g, err := gsm.New(ctx, gsm.Config{
         ProjectID: "my-gcp-project",
     })
     if err != nil {
-        return nil, err
+        return nil, nil, err
     }
-    // Penting: tutup client saat shutdown.
-    // defer g.Close()
+    closeClient := func() error { return g.Close() } // panggil saat shutdown
 
     kp, err := secret.NewFileKeyProvider("k1", "/etc/app/master.key")
     if err != nil {
-        return nil, err
+        return nil, nil, err
     }
     hub, err := secret.New(secret.WithKeyProvider(kp))
     if err != nil {
-        return nil, err
+        return nil, nil, err
     }
     if err := hub.Register(g); err != nil {
-        return nil, err
+        return nil, nil, err
     }
     if err := hub.SetDefault(gsm.RegistryName); err != nil {
-        return nil, err
+        return nil, nil, err
     }
-    return hub, nil
+    return hub, closeClient, nil
 }
 ```
 
-Kontrak `Get`/`Put`/`Rotate`/`ListVersions`/`DeleteVersion` sama dengan
-HashiCorp; bedanya `DeleteVersion` GSM bersifat **destroy ireversibel**.
-`ref.Key` yang bukan secret ID valid (mis. mengandung `/`) dipetakan otomatis
-oleh `gsm.SecretID(key)`.
+Kontrak adaptor GSM sama dengan HashiCorp; bedanya `DeleteVersion` GSM
+bersifat **destroy ireversibel**. `ref.Key` yang bukan secret ID valid (mis.
+mengandung `/`) dipetakan otomatis oleh `gsm.SecretID(key)`. Sama seperti
+Vault, BE hanya berinteraksi dengan `hub`, bukan dengan `*gsm.Adaptor`.
 
 ### 2. Module adaptor tersedia
 
