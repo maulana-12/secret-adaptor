@@ -14,7 +14,8 @@ Jangan menaruh kode atau `go.mod` di root `other/`.
 1. Buat `module/v1/other/<op>/`.
 2. Isi `go.mod` dengan module path
    `github.com/maulana-12/secret-adaptor/module/v1/other/<op>`.
-3. Implementasikan `secret.OpAdaptor` (`Name` + `Run`): plaintext hanya lewat
+3. Implementasikan `secret.OpAdaptor` lengkap: `Name`, `Ref` (eksklusif per
+   Hub), `SecretSpec`, `Lifecycle`, dan `Run` — plaintext hanya lewat
    `plain.Reveal`, kembalikan hasil jadi, fail-closed pada buffer destroyed.
 4. Tambahkan test conformance:
 

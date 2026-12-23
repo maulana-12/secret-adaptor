@@ -13,8 +13,9 @@ Jangan menaruh kode atau `go.mod` di root `others/`.
 1. Buat `vault/v1/others/<backend>/`.
 2. Isi `go.mod` dengan module path
    `github.com/maulana-12/secret-adaptor/vault/v1/others/<backend>`.
-3. Implementasikan `secret.Adaptor` (`Name` + `Get`) dan capability opsional
-   yang didukung backend (`Writer`, `Versioner`, `Watcher`, `Rotator`).
+3. Implementasikan `secret.Adaptor` (`Name` + `Get` + `Put` + `Rotate`); bila
+   backend mendukung versioning, tambahkan `secret.VersionStore`
+   (`ListVersions`/`DeleteVersion`).
 4. Tambahkan test conformance:
 
    ```go
@@ -25,7 +26,9 @@ Jangan menaruh kode atau `go.mod` di root `others/`.
 
 5. Daftarkan modul di `go.work`, tulis `readme.md`, dan update matriks root.
 
-Checklist lengkap ada di root `readme.md` (payload opaque, key absen → error +
-payload nil, `Put` roundtrip byte-identical, `Watch` metadata-only, rotasi &
-grace: `Get` per versi, jangan hapus versi lama, `Version` konsisten, retensi
-backend ≥ grace window, dst.).
+Checklist lengkap ada di root `readme.md` dan
+`.knowledges/docs/how-to-add-adaptor.md` (payload opaque, key/versi absen →
+error membungkus `secret.ErrSecretNotFound` + payload `nil`, `Put`/`Rotate`
+roundtrip byte-identical, `Rotate` mengembalikan ID versi baru, rotasi & grace:
+`Get` per versi, jangan hapus versi lama, retensi lewat `VersionStore` sesuai
+`LifecyclePolicy` module, dst.).

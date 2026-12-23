@@ -10,15 +10,15 @@ import (
 )
 
 // sdkRetention adapts the real Secret Manager client to VersionRetention.
-// Pagination is owned here: ListVersionNames drains every page and omits
+// Pagination is owned here: ListVersions drains every page and omits
 // DESTROYED versions, which no longer hold data and cannot be destroyed
 // again.
 type sdkRetention struct {
 	client *secretmanager.Client
 }
 
-// NewSDKRetention wraps a real Secret Manager client with the Pruner subset
-// used by the adaptor's ListVersions/DeleteVersion implementation.
+// NewSDKRetention wraps a real Secret Manager client with the VersionStore
+// subset used by the adaptor's ListVersions/DeleteVersion implementation.
 func NewSDKRetention(client *secretmanager.Client) VersionRetention {
 	return sdkRetention{client: client}
 }

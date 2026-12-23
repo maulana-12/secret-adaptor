@@ -404,6 +404,20 @@ func putPayload(t *testing.T, a *Adaptor, ref secret.Ref, payload []byte) {
 	}
 }
 
+func rotatePayload(t *testing.T, a *Adaptor, ref secret.Ref, payload []byte) string {
+	t.Helper()
+	buf, err := secret.NewBuffer(append([]byte(nil), payload...))
+	if err != nil {
+		t.Skipf("locked memory unavailable: %v", err)
+	}
+	defer func() { _ = buf.Destroy() }()
+	version, err := a.Rotate(context.Background(), ref, buf)
+	if err != nil {
+		t.Fatalf("Rotate(%q, version=%q): %v", ref.Key, ref.Version, err)
+	}
+	return version
+}
+
 func TestPrunerListAndDelete(t *testing.T) {
 	f, srv := newFakeVault(t)
 	a := newAdaptor(t, srv)
@@ -462,6 +476,8 @@ func TestPrunerListAndDelete(t *testing.T) {
 		t.Fatal("ListVersions on an absent key must fail")
 	} else if got != nil {
 		t.Fatal("ListVersions on an absent key must return a nil slice")
+	} else if !errors.Is(err, secret.ErrSecretNotFound) {
+		t.Fatalf("ListVersions absent err = %v, want secret.ErrSecretNotFound", err)
 	}
 
 	// Destroyed versions are omitted from the listing as well.
@@ -472,23 +488,6 @@ func TestPrunerListAndDelete(t *testing.T) {
 	}
 	if len(destroyed) != 1 || destroyed[0].ID != "3" {
 		t.Fatalf("ListVersions after destroy = %v, want [3]", destroyed)
-	}
-}
-
-func TestRetentionPolicyConfig(t *testing.T) {
-	_, srv := newFakeVault(t)
-	a, err := New(Config{
-		Address:         srv.URL,
-		Token:           "test-token",
-		HTTPClient:      srv.Client(),
-		RetentionPolicy: secret.RetentionPolicy{KeepVersions: 3, MaxAge: 48 * time.Hour},
-	})
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	got := a.RetentionPolicy()
-	if got.KeepVersions != 3 || got.MaxAge != 48*time.Hour {
-		t.Fatalf("RetentionPolicy = %+v, want keep=3 maxAge=48h", got)
 	}
 }
 
@@ -514,11 +513,11 @@ func TestPutGetVersionAndGrace(t *testing.T) {
 
 	oldPayload := []byte("spa1|1|grace-old|opaque-ciphertext-old")
 	putPayload(t, a, ref, oldPayload)
-
-	v1, err := a.Version(ctx, ref)
-	if err != nil || v1 != "1" {
-		t.Fatalf("Version after first Put = (%q, %v), want \"1\"", v1, err)
+	versions, err := a.ListVersions(ctx, ref)
+	if err != nil || len(versions) != 1 || versions[0].ID != "1" {
+		t.Fatalf("ListVersions after first Put = (%+v, %v), want ID 1", versions, err)
 	}
+	v1 := versions[0].ID
 	got, err := a.Get(ctx, ref)
 	if err != nil || !bytes.Equal(got, oldPayload) {
 		t.Fatalf("Get after first Put = (%x, %v), want %x", got, err, oldPayload)
@@ -529,11 +528,9 @@ func TestPutGetVersionAndGrace(t *testing.T) {
 	for i := range newPayload {
 		newPayload[i] = byte(i)
 	}
-	putPayload(t, a, ref, newPayload)
-
-	v2, err := a.Version(ctx, ref)
-	if err != nil || v2 != "2" || v2 == v1 {
-		t.Fatalf("Version after second Put = (%q, %v), want \"2\"", v2, err)
+	v2 := rotatePayload(t, a, ref, newPayload)
+	if v2 != "2" || v2 == v1 {
+		t.Fatalf("Rotate returned version %q, want \"2\"", v2)
 	}
 	got, err = a.Get(ctx, ref)
 	if err != nil || !bytes.Equal(got, newPayload) {
@@ -549,10 +546,9 @@ func TestPutGetVersionAndGrace(t *testing.T) {
 
 	// A re-sealed ciphertext becomes another new version; prior versions stay.
 	rewrapped := []byte("spa1|1|grace-rewrapped|different-ciphertext")
-	putPayload(t, a, ref, rewrapped)
-	v3, err := a.Version(ctx, ref)
-	if err != nil || v3 != "3" {
-		t.Fatalf("Version after third Put = (%q, %v), want \"3\"", v3, err)
+	v3 := rotatePayload(t, a, ref, rewrapped)
+	if v3 != "3" {
+		t.Fatalf("Rotate returned version %q, want \"3\"", v3)
 	}
 	gotNew, err := a.Get(ctx, ref)
 	if err != nil || !bytes.Equal(gotNew, rewrapped) {
@@ -611,9 +607,9 @@ func TestDeletedVersionDoesNotFallbackToLatest(t *testing.T) {
 	if err != nil || !bytes.Equal(latest, latestPayload) {
 		t.Fatalf("Get latest after old-version removal = (%x, %v), want %x", latest, err, latestPayload)
 	}
-	v, err := a.Version(ctx, ref)
-	if err != nil || v != "3" {
-		t.Fatalf("Version after three Puts = (%q, %v), want \"3\"", v, err)
+	versions, err := a.ListVersions(ctx, ref)
+	if err != nil || len(versions) != 1 || versions[0].ID != "3" {
+		t.Fatalf("ListVersions after removals = (%+v, %v), want ID 3", versions, err)
 	}
 }
 
@@ -623,14 +619,14 @@ func TestNotFoundErrors(t *testing.T) {
 	ctx := context.Background()
 	ref := secret.Ref{Adaptor: a.Name(), Key: "absent/key"}
 
-	if got, err := a.Get(ctx, ref); !errors.Is(err, ErrNotFound) || got != nil {
-		t.Fatalf("Get absent = (%x, %v), want nil + ErrNotFound", got, err)
+	if got, err := a.Get(ctx, ref); !errors.Is(err, ErrNotFound) || !errors.Is(err, secret.ErrSecretNotFound) || got != nil {
+		t.Fatalf("Get absent = (%x, %v), want nil + ErrNotFound wrapping secret.ErrSecretNotFound", got, err)
 	}
 	if got, err := a.Get(ctx, secret.Ref{Adaptor: a.Name(), Key: ref.Key, Version: "1"}); !errors.Is(err, ErrNotFound) || got != nil {
 		t.Fatalf("Get absent pinned = (%x, %v), want nil + ErrNotFound", got, err)
 	}
-	if got, err := a.Version(ctx, ref); !errors.Is(err, ErrNotFound) || got != "" {
-		t.Fatalf("Version absent = (%q, %v), want empty + ErrNotFound", got, err)
+	if got, err := a.ListVersions(ctx, ref); !errors.Is(err, ErrNotFound) || !errors.Is(err, secret.ErrSecretNotFound) || got != nil {
+		t.Fatalf("ListVersions absent = (%+v, %v), want nil + ErrNotFound wrapping secret.ErrSecretNotFound", got, err)
 	}
 }
 
@@ -832,11 +828,14 @@ func TestInvalidRefsDoNotCallBackend(t *testing.T) {
 		if got, err := a.Get(ctx, ref); !errors.Is(err, ErrInvalidRef) || got != nil {
 			t.Fatalf("Get(%+v) = (%x, %v), want nil + ErrInvalidRef", ref, got, err)
 		}
-		if got, err := a.Version(ctx, ref); !errors.Is(err, ErrInvalidRef) || got != "" {
-			t.Fatalf("Version(%+v) = (%q, %v), want empty + ErrInvalidRef", ref, got, err)
+		if _, err := a.ListVersions(ctx, ref); !errors.Is(err, ErrInvalidRef) {
+			t.Fatalf("ListVersions(%+v) err = %v, want ErrInvalidRef", ref, err)
 		}
 		if err := a.Put(ctx, ref, nil); !errors.Is(err, ErrInvalidRef) {
 			t.Fatalf("Put(%+v) err = %v, want ErrInvalidRef", ref, err)
+		}
+		if _, err := a.Rotate(ctx, ref, nil); !errors.Is(err, ErrInvalidRef) {
+			t.Fatalf("Rotate(%+v) err = %v, want ErrInvalidRef", ref, err)
 		}
 	}
 	if after := f.requestCount(); after != before {
@@ -863,8 +862,14 @@ func TestDestroyedBufferAndCanceledContext(t *testing.T) {
 	if err := a.Put(context.Background(), ref, destroyed); !errors.Is(err, secret.ErrBufferDestroyed) {
 		t.Fatalf("Put destroyed buffer err = %v, want ErrBufferDestroyed", err)
 	}
+	if _, err := a.Rotate(context.Background(), ref, nil); !errors.Is(err, secret.ErrBufferDestroyed) {
+		t.Fatalf("Rotate nil buffer err = %v, want ErrBufferDestroyed", err)
+	}
+	if _, err := a.Rotate(context.Background(), ref, destroyed); !errors.Is(err, secret.ErrBufferDestroyed) {
+		t.Fatalf("Rotate destroyed buffer err = %v, want ErrBufferDestroyed", err)
+	}
 	if got := f.requestCount(); got != before {
-		t.Fatalf("destroyed buffer Put issued %d requests, want 0", got-before)
+		t.Fatalf("destroyed buffer Put/Rotate issued %d requests, want 0", got-before)
 	}
 
 	buf, err := secret.NewBuffer([]byte("spa1|1|canceled|value"))
@@ -877,14 +882,14 @@ func TestDestroyedBufferAndCanceledContext(t *testing.T) {
 	if err := a.Put(ctx, ref, buf); !errors.Is(err, context.Canceled) {
 		t.Fatalf("Put canceled ctx err = %v, want context.Canceled", err)
 	}
+	if _, err := a.Rotate(ctx, ref, buf); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Rotate canceled ctx err = %v, want context.Canceled", err)
+	}
 	if buf.IsDestroyed() {
-		t.Fatal("Put must not destroy caller's buffer")
+		t.Fatal("Put/Rotate must not destroy caller's buffer")
 	}
 	if got, err := a.Get(ctx, ref); !errors.Is(err, context.Canceled) || got != nil {
 		t.Fatalf("Get canceled ctx = (%x, %v), want nil + context.Canceled", got, err)
-	}
-	if got, err := a.Version(ctx, ref); !errors.Is(err, context.Canceled) || got != "" {
-		t.Fatalf("Version canceled ctx = (%q, %v), want empty + context.Canceled", got, err)
 	}
 }
 
@@ -921,9 +926,9 @@ func TestConcurrentPutGet(t *testing.T) {
 				errCh <- fmt.Errorf("worker %d Get = %x, want %x", i, got, payload)
 				return
 			}
-			version, err := a.Version(ctx, ref)
-			if err != nil || version != "1" {
-				errCh <- fmt.Errorf("worker %d Version = (%q, %v), want \"1\"", i, version, err)
+			versions, err := a.ListVersions(ctx, ref)
+			if err != nil || len(versions) != 1 || versions[0].ID != "1" {
+				errCh <- fmt.Errorf("worker %d ListVersions = (%+v, %v), want ID 1", i, versions, err)
 			}
 		}(i)
 	}
@@ -984,8 +989,8 @@ func TestTokenFuncUsesFreshTokenPerRequest(t *testing.T) {
 	if got, err := a.Get(context.Background(), ref); err != nil || !bytes.Equal(got, []byte("first")) {
 		t.Fatalf("Get = (%q, %v), want first", got, err)
 	}
-	if got, err := a.Version(context.Background(), ref); err != nil || got != "1" {
-		t.Fatalf("Version = (%q, %v), want 1", got, err)
+	if got := rotatePayload(t, a, ref, []byte("second")); got != "2" {
+		t.Fatalf("Rotate version = %q, want 2", got)
 	}
 
 	f.mu.Lock()
@@ -1017,8 +1022,8 @@ func TestTokenFuncErrorsFailClosed(t *testing.T) {
 	if got, err := a.Get(context.Background(), ref); err == nil || got != nil {
 		t.Fatalf("Get = (%q, %v), want error + nil", got, err)
 	}
-	if _, err := a.Version(context.Background(), ref); err == nil {
-		t.Fatal("Version succeeded despite token error")
+	if _, err := a.ListVersions(context.Background(), ref); err == nil {
+		t.Fatal("ListVersions succeeded despite token error")
 	}
 	buf, err := secret.NewBuffer([]byte("value"))
 	if err != nil {
@@ -1027,6 +1032,9 @@ func TestTokenFuncErrorsFailClosed(t *testing.T) {
 	defer func() { _ = buf.Destroy() }()
 	if err := a.Put(context.Background(), ref, buf); err == nil {
 		t.Fatal("Put succeeded despite token error")
+	}
+	if _, err := a.Rotate(context.Background(), ref, buf); err == nil {
+		t.Fatal("Rotate succeeded despite token error")
 	}
 	if f.requests != 0 {
 		t.Fatalf("backend requests = %d, want 0", f.requests)

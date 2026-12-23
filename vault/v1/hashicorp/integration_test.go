@@ -68,35 +68,43 @@ func TestIntegrationVaultKVv2(t *testing.T) {
 		}
 	}()
 
-	put := func(payload []byte) {
+	write := func(rotate bool, payload []byte) string {
 		t.Helper()
 		buf, err := secret.NewBuffer(append([]byte(nil), payload...))
 		if err != nil {
 			t.Skipf("locked memory unavailable: %v", err)
 		}
 		defer func() { _ = buf.Destroy() }()
+		if rotate {
+			version, err := a.Rotate(ctx, ref, buf)
+			if err != nil {
+				t.Fatalf("Rotate: %v", err)
+			}
+			return version
+		}
 		if err := a.Put(ctx, ref, buf); err != nil {
 			t.Fatalf("Put: %v", err)
 		}
+		return ""
 	}
 
 	oldPayload := []byte("spa1|1|it-old|opaque-ciphertext-old")
 	newPayload := []byte("spa1|1|it-new|opaque-ciphertext-new")
 
-	put(oldPayload)
-	v1, err := a.Version(ctx, ref)
-	if err != nil || v1 == "" {
-		t.Fatalf("Version after first Put = (%q, %v)", v1, err)
+	write(false, oldPayload)
+	versions, err := a.ListVersions(ctx, ref)
+	if err != nil || len(versions) == 0 || versions[len(versions)-1].ID == "" {
+		t.Fatalf("ListVersions after first Put = (%+v, %v)", versions, err)
 	}
+	v1 := versions[len(versions)-1].ID
 	got, err := a.Get(ctx, ref)
 	if err != nil || !bytes.Equal(got, oldPayload) {
 		t.Fatalf("Get after first Put = (%q, %v), want %q", got, err, oldPayload)
 	}
 
-	put(newPayload)
-	v2, err := a.Version(ctx, ref)
-	if err != nil || v2 == "" || v2 == v1 {
-		t.Fatalf("Version after second Put = (%q, %v), want change from %q", v2, err, v1)
+	v2 := write(true, newPayload)
+	if v2 == "" || v2 == v1 {
+		t.Fatalf("Rotate version = %q, want change from %q", v2, v1)
 	}
 
 	// Grace period: previous version stays readable by explicit pin.
@@ -115,8 +123,8 @@ func TestIntegrationVaultKVv2(t *testing.T) {
 	}
 }
 
-// TestIntegrationPruner exercises the Pruner capability against a real Vault
-// KV v2 mount: listing must be oldest-first, soft-deleted versions must
+// TestIntegrationPruner exercises the VersionStore capability against a real
+// Vault KV v2 mount: listing must be oldest-first, soft-deleted versions must
 // vanish from the listing and fail pinned reads.
 func TestIntegrationPruner(t *testing.T) {
 	address := os.Getenv("VAULT_ADDR")
@@ -149,17 +157,22 @@ func TestIntegrationPruner(t *testing.T) {
 		if err != nil {
 			t.Skipf("locked memory unavailable: %v", err)
 		}
-		if err := a.Put(ctx, ref, buf); err != nil {
-			t.Fatalf("Put %d: %v", i+1, err)
-		}
-		_ = buf.Destroy()
 		if i == 0 {
-			v1, err = a.Version(ctx, ref)
-		} else {
-			v2, err = a.Version(ctx, ref)
+			if err := a.Put(ctx, ref, buf); err != nil {
+				t.Fatalf("Put: %v", err)
+			}
+			_ = buf.Destroy()
+			versions, err := a.ListVersions(ctx, ref)
+			if err != nil || len(versions) == 0 {
+				t.Fatalf("ListVersions after Put = (%+v, %v)", versions, err)
+			}
+			v1 = versions[len(versions)-1].ID
+			continue
 		}
+		v2, err = a.Rotate(ctx, ref, buf)
+		_ = buf.Destroy()
 		if err != nil || v1 == "" || v2 == "" {
-			t.Fatalf("Version after Put %d: (%q, %v)", i+1, v2, err)
+			t.Fatalf("Rotate after Put: (%q, %v)", v2, err)
 		}
 	}
 

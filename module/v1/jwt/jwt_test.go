@@ -89,22 +89,33 @@ func TestNames(t *testing.T) {
 	}
 }
 
-func TestSecretSpecDeclaration(t *testing.T) {
-	// Both ops must implement the optional SecretSpecProvider capability so
-	// hub.RotateFor/RotateForOps and the CLI rotate --op know the key shape.
-	var _ secret.SecretSpecProvider = SignOp{}
-	var _ secret.SecretSpecProvider = VerifyOp{}
+func TestOpAdaptorDeclaration(t *testing.T) {
+	var _ secret.OpAdaptor = SignOp{}
+	var _ secret.OpAdaptor = VerifyOp{}
 
-	want := secret.SecretSpec{EntropyBits: hmacKeyBits, Format: secret.SecretFormatRaw}
-	if got := (SignOp{}).SecretSpec(); got != want {
-		t.Fatalf("SignOp.SecretSpec = %+v, want %+v", got, want)
-	}
-	if got := (VerifyOp{}).SecretSpec(); got != want {
-		t.Fatalf("VerifyOp.SecretSpec = %+v, want %+v", got, want)
+	wantSpec := secret.SecretSpec{EntropyBits: hmacKeyBits, Format: secret.SecretFormatRaw}
+	wantRef := secret.Ref{Key: DefaultRefKey}
+	wantLifecycle := secret.LifecyclePolicy{MaxKeep: 2, TTL: 24 * time.Hour, GraceTTL: time.Hour}
+	for _, tc := range []struct {
+		name string
+		op   secret.OpAdaptor
+	}{
+		{name: "sign", op: SignOp{}},
+		{name: "verify", op: VerifyOp{}},
+	} {
+		if got := tc.op.Ref(); got != wantRef {
+			t.Fatalf("%s.Ref = %+v, want %+v", tc.name, got, wantRef)
+		}
+		if got := tc.op.SecretSpec(); got != wantSpec {
+			t.Fatalf("%s.SecretSpec = %+v, want %+v", tc.name, got, wantSpec)
+		}
+		if got := tc.op.Lifecycle(); got != wantLifecycle {
+			t.Fatalf("%s.Lifecycle = %+v, want %+v", tc.name, got, wantLifecycle)
+		}
 	}
 
-	// Mirror the upstream fail-closed validation so a malformed declaration
-	// is caught here even before RegisterOp rejects it.
+	// Mirror the upstream fail-closed validation so malformed declarations are
+	// caught here even before RegisterOp rejects them.
 	spec := (SignOp{}).SecretSpec()
 	if spec.EntropyBits <= 0 || spec.EntropyBits%8 != 0 {
 		t.Fatalf("EntropyBits = %d, want a positive multiple of 8", spec.EntropyBits)
@@ -113,6 +124,13 @@ func TestSecretSpecDeclaration(t *testing.T) {
 	case secret.SecretFormatRaw, secret.SecretFormatHex, secret.SecretFormatBase64URL:
 	default:
 		t.Fatalf("Format = %q, want a known secret.SecretFormat", spec.Format)
+	}
+	if ref := (SignOp{}).Ref(); ref.Key == "" {
+		t.Fatal("Ref().Key must be non-empty")
+	}
+	lc := (SignOp{}).Lifecycle()
+	if lc.MaxKeep < 1 || lc.TTL < 0 || lc.GraceTTL < 0 || (lc.MaxKeep > 1 && lc.GraceTTL == 0) {
+		t.Fatalf("Lifecycle = %+v, want a valid policy", lc)
 	}
 }
 

@@ -1,7 +1,7 @@
 // Package gsm implements a secret.Adaptor for Google Secret Manager.
 //
 // Secrets are stored as opaque envelope ciphertext: Get returns the payload
-// bytes verbatim and Put writes the bytes handed over by the Hub without
+// bytes verbatim and Put/Rotate write the bytes handed over by the Hub without
 // interpreting them. The adaptor never sees plaintext and never holds an
 // envelope key.
 package gsm
@@ -16,7 +16,6 @@ import (
 	"strings"
 	"time"
 
-	pubsub "cloud.google.com/go/pubsub/v2"
 	secretmanager "cloud.google.com/go/secretmanager/apiv1"
 	"cloud.google.com/go/secretmanager/apiv1/secretmanagerpb"
 	"github.com/googleapis/gax-go/v2"
@@ -31,21 +30,12 @@ const RegistryName = "gsm"
 // Sentinel errors returned by the adaptor.
 var (
 	// ErrNotFound is wrapped when a secret or secret version does not exist
-	// (or has been destroyed/expired).
-	ErrNotFound = errors.New("gsm: secret not found")
+	// (or has been destroyed/expired). It also wraps secret.ErrSecretNotFound
+	// so the Hub can distinguish an absent key from an operational failure.
+	ErrNotFound = fmt.Errorf("gsm: secret not found: %w", secret.ErrSecretNotFound)
 	// ErrInvalidRef is returned for a Ref with an empty or malformed key or
 	// version.
 	ErrInvalidRef = errors.New("gsm: invalid ref")
-	// ErrVersionDestroyed is returned by Version when the reported version is
-	// in the DESTROYED state.
-	ErrVersionDestroyed = errors.New("gsm: secret version destroyed")
-	// ErrVersionDisabled is returned by Version when the reported version is
-	// in the DISABLED state (AccessSecretVersion would fail with
-	// FAILED_PRECONDITION).
-	ErrVersionDisabled = errors.New("gsm: secret version disabled")
-	// ErrInvalidSubscription is returned when Config.Subscription is neither a
-	// subscription ID nor a projects/<project>/subscriptions/<id> resource name.
-	ErrInvalidSubscription = errors.New("gsm: invalid subscription")
 )
 
 // Client is the subset of *secretmanager.Client used by the adaptor. It is an
@@ -53,7 +43,6 @@ var (
 type Client interface {
 	AccessSecretVersion(ctx context.Context, req *secretmanagerpb.AccessSecretVersionRequest, opts ...gax.CallOption) (*secretmanagerpb.AccessSecretVersionResponse, error)
 	AddSecretVersion(ctx context.Context, req *secretmanagerpb.AddSecretVersionRequest, opts ...gax.CallOption) (*secretmanagerpb.SecretVersion, error)
-	GetSecretVersion(ctx context.Context, req *secretmanagerpb.GetSecretVersionRequest, opts ...gax.CallOption) (*secretmanagerpb.SecretVersion, error)
 	CreateSecret(ctx context.Context, req *secretmanagerpb.CreateSecretRequest, opts ...gax.CallOption) (*secretmanagerpb.Secret, error)
 }
 
@@ -65,60 +54,35 @@ type Config struct {
 	// using Application Default Credentials. The adaptor closes a client it
 	// created itself.
 	Client Client
-	// Retention optionally overrides the Secret Manager subset used by the
-	// Pruner capability (ListVersions/DeleteVersion). When nil, an injected
+	// Retention optionally overrides the Secret Manager subset used by
+	// VersionStore (ListVersions/DestroyVersion). When nil, an injected
 	// Client that also implements VersionRetention is used, and a client
 	// created by New is wrapped with NewSDKRetention automatically.
 	Retention VersionRetention
-	// RetentionPolicy declares this module adaptor's Hub-enforced version
-	// retention policy (KeepVersions count and/or MaxAge TTL). Zero disables
-	// Hub pruning (fail-safe); the Hub evaluates and deletes through the
-	// Pruner primitives, never via GSM lifecycle/date fields.
-	RetentionPolicy secret.RetentionPolicy
-	// Subscription enables the optional Pub/Sub Watcher capability. It may be
-	// a short subscription ID (resolved in ProjectID) or a full resource name
-	// "projects/<project>/subscriptions/<id>". When empty, Watch returns an
-	// idle channel and emits no events (Hub falls back to Versioner polling).
-	Subscription string
-	// Receiver overrides the Pub/Sub notification source. It is intended for
-	// tests; when nil and Subscription is set, New creates a Pub/Sub client
-	// using Application Default Credentials.
-	Receiver NotificationReceiver
 	// Replication controls the replication policy used when Put auto-creates a
 	// missing secret. Nil defaults to automatic replication. Set this to a
 	// user-managed replication (for example with CMEK) when project policy
 	// requires it; the adaptor does not mutate the value.
 	Replication *secretmanagerpb.Replication
-	// OnWatchError is an optional observability hook invoked whenever the
-	// shared Pub/Sub receive loop returns an error and is about to retry. The
-	// callback runs synchronously on the receive-loop goroutine, so it must
-	// return quickly and must not block or call Watch/stop.
-	OnWatchError func(error)
 }
 
-// VersionRetention is the Secret Manager subset used by the Pruner
+// VersionRetention is the Secret Manager subset used by the VersionStore
 // capability: listing version resources of a secret (pagination and
-// DESTROYED-version filtering are owned by the implementation) and
-// destroying one version resource.
+// DESTROYED-version filtering are owned by the implementation) and destroying
+// one version resource.
 type VersionRetention interface {
 	ListVersions(ctx context.Context, parent string) ([]*secretmanagerpb.SecretVersion, error)
 	DestroyVersion(ctx context.Context, name string) error
 }
 
 // Adaptor is a secret backend adaptor for Google Secret Manager.
-// It implements secret.Adaptor, secret.Writer, secret.Versioner,
-// secret.Watcher, and secret.Pruner.
+// It implements secret.Adaptor and secret.VersionStore.
 type Adaptor struct {
-	projectID       string
-	client          Client
-	retention       VersionRetention
-	retentionPolicy secret.RetentionPolicy
-	receiver        NotificationReceiver
-	subscription    string
-	replication     *secretmanagerpb.Replication
-	onWatchError    func(error)
-	watch           *watchState
-	closers         []func() error
+	projectID   string
+	client      Client
+	retention   VersionRetention
+	replication *secretmanagerpb.Replication
+	closers     []func() error
 }
 
 // New constructs a GSM adaptor. If cfg.Client is nil it creates a client with
@@ -140,11 +104,8 @@ func New(ctx context.Context, cfg Config) (*Adaptor, error) {
 		}
 	}
 	a := &Adaptor{
-		projectID:       cfg.ProjectID,
-		retentionPolicy: cfg.RetentionPolicy,
-		replication:     replication,
-		onWatchError:    cfg.OnWatchError,
-		watch:           newWatchState(),
+		projectID:   cfg.ProjectID,
+		replication: replication,
 	}
 	if cfg.Client != nil {
 		a.client = cfg.Client
@@ -163,25 +124,6 @@ func New(ctx context.Context, cfg Config) (*Adaptor, error) {
 	if cfg.Retention != nil {
 		a.retention = cfg.Retention
 	}
-	if cfg.Subscription != "" {
-		subProject, subID, err := parseSubscription(cfg.Subscription, cfg.ProjectID)
-		if err != nil {
-			_ = a.Close()
-			return nil, err
-		}
-		a.subscription = subID
-		if cfg.Receiver != nil {
-			a.receiver = cfg.Receiver
-		} else {
-			pubsubClient, err := pubsub.NewClient(ctx, subProject)
-			if err != nil {
-				_ = a.Close()
-				return nil, fmt.Errorf("gsm: create pubsub client: %w", err)
-			}
-			a.receiver = &pubsubReceiver{client: pubsubClient}
-			a.closers = append(a.closers, pubsubClient.Close)
-		}
-	}
 	return a, nil
 }
 
@@ -189,8 +131,8 @@ func New(ctx context.Context, cfg Config) (*Adaptor, error) {
 // and Hub.SetDefault.
 func (a *Adaptor) Name() string { return RegistryName }
 
-// Close releases SDK clients created by New (Secret Manager and Pub/Sub). It
-// is a no-op for injected clients.
+// Close releases SDK clients created by New. It is a no-op for injected
+// clients.
 func (a *Adaptor) Close() error {
 	if a == nil {
 		return nil
@@ -211,7 +153,8 @@ func (a *Adaptor) Close() error {
 
 // Get implements secret.Adaptor. It reads the opaque envelope ciphertext for
 // ref and returns the payload bytes verbatim. A missing secret or version
-// returns a nil payload and an error wrapping ErrNotFound.
+// returns a nil payload and an error wrapping ErrNotFound (and
+// secret.ErrSecretNotFound).
 func (a *Adaptor) Get(ctx context.Context, ref secret.Ref) ([]byte, error) {
 	if err := validateRef(ref); err != nil {
 		return nil, err
@@ -233,38 +176,9 @@ func (a *Adaptor) Get(ctx context.Context, ref secret.Ref) ([]byte, error) {
 	return append([]byte(nil), data...), nil
 }
 
-// Version implements secret.Versioner. It reports the numeric version ID of
-// ref (latest when ref.Version is empty). The identifier changes whenever a
-// new secret version is added via Put.
-func (a *Adaptor) Version(ctx context.Context, ref secret.Ref) (string, error) {
-	if err := validateRef(ref); err != nil {
-		return "", err
-	}
-	key, err := SecretID(ref.Key)
-	if err != nil {
-		return "", err
-	}
-	resp, err := a.client.GetSecretVersion(ctx, &secretmanagerpb.GetSecretVersionRequest{
-		Name: a.versionName(key, ref.Version),
-	})
-	if err != nil {
-		return "", a.wrapError("version", ref, err)
-	}
-	switch resp.GetState() {
-	case secretmanagerpb.SecretVersion_DESTROYED:
-		return "", fmt.Errorf("%w: gsm: version %q", ErrVersionDestroyed, ref.Key)
-	case secretmanagerpb.SecretVersion_DISABLED:
-		return "", fmt.Errorf("%w: gsm: version %q", ErrVersionDisabled, ref.Key)
-	}
-	id := versionID(resp.GetName())
-	if id == "" {
-		return "", fmt.Errorf("gsm: version %q: backend returned an empty version name", ref.Key)
-	}
-	return id, nil
-}
-
-// Put implements secret.Writer. It stores the opaque ciphertext as a new
-// secret version without destroying or modifying any previous version.
+// Put implements secret.Adaptor for initial creation of ref. It stores the
+// opaque ciphertext as a new secret version without destroying or modifying
+// any previous version.
 //
 // The secret is created automatically when it does not exist yet (matching
 // the conformance contract for a fresh key). The payload is sent to the
@@ -278,16 +192,8 @@ func (a *Adaptor) Put(ctx context.Context, ref secret.Ref, value *secret.Buffer)
 	if err != nil {
 		return err
 	}
-	if value == nil || value.IsDestroyed() {
-		return secret.ErrBufferDestroyed
-	}
-	var payload []byte
-	if err := value.Reveal(func(raw []byte) error {
-		// Copy out of the reveal scope before the network call; never retain
-		// raw after the callback returns.
-		payload = append([]byte(nil), raw...)
-		return nil
-	}); err != nil {
+	payload, err := revealPayload(value)
+	if err != nil {
 		return err
 	}
 	defer clear(payload)
@@ -322,16 +228,57 @@ func (a *Adaptor) Put(ctx context.Context, ref secret.Ref, value *secret.Buffer)
 	return nil
 }
 
-// RetentionPolicy implements secret.Pruner, returning the policy this module
-// adaptor declares for Hub-enforced version retention.
-func (a *Adaptor) RetentionPolicy() secret.RetentionPolicy {
-	return a.retentionPolicy
+// Rotate implements secret.Adaptor. It stores the opaque ciphertext as a new
+// secret version and returns the numeric version ID it created. Previous
+// versions are never destroyed or modified.
+func (a *Adaptor) Rotate(ctx context.Context, ref secret.Ref, value *secret.Buffer) (string, error) {
+	if err := validateRef(ref); err != nil {
+		return "", err
+	}
+	key, err := SecretID(ref.Key)
+	if err != nil {
+		return "", err
+	}
+	payload, err := revealPayload(value)
+	if err != nil {
+		return "", err
+	}
+	defer clear(payload)
+
+	resp, err := a.client.AddSecretVersion(ctx, &secretmanagerpb.AddSecretVersionRequest{
+		Parent:  a.secretParent(key),
+		Payload: &secretmanagerpb.SecretPayload{Data: payload},
+	})
+	if err != nil {
+		return "", a.wrapError("rotate", ref, err)
+	}
+	id := versionID(resp.GetName())
+	if id == "" {
+		return "", fmt.Errorf("gsm: rotate %q: backend returned an empty version name", ref.Key)
+	}
+	return id, nil
 }
 
-// ListVersions implements secret.Pruner. It reports the numeric version IDs
-// of ref with their backend creation times, oldest first and newest last,
+// revealPayload copies the opaque buffer out of the Reveal scope so the raw
+// slice is never retained after the closure returns.
+func revealPayload(value *secret.Buffer) ([]byte, error) {
+	if value == nil || value.IsDestroyed() {
+		return nil, secret.ErrBufferDestroyed
+	}
+	var payload []byte
+	if err := value.Reveal(func(raw []byte) error {
+		payload = append([]byte(nil), raw...)
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	return payload, nil
+}
+
+// ListVersions implements secret.VersionStore. It reports the numeric version
+// IDs of ref with their backend creation times, oldest first and newest last,
 // omitting DESTROYED versions. A missing secret returns a nil slice and an
-// error wrapping ErrNotFound.
+// error wrapping ErrNotFound (and secret.ErrSecretNotFound).
 func (a *Adaptor) ListVersions(ctx context.Context, ref secret.Ref) ([]secret.VersionInfo, error) {
 	if err := validateRef(ref); err != nil {
 		return nil, err
@@ -375,10 +322,10 @@ func (a *Adaptor) ListVersions(ctx context.Context, ref secret.Ref) ([]secret.Ve
 	return out, nil
 }
 
-// DeleteVersion implements secret.Pruner. It destroys one version of ref
-// (irreversible, matching Secret Manager semantics); destroyed versions are
-// omitted by ListVersions and pinned reads fail closed. A missing secret or
-// version fails without side effects.
+// DeleteVersion implements secret.VersionStore. It destroys one version of
+// ref (irreversible, matching Secret Manager semantics); destroyed versions
+// are omitted by ListVersions and pinned reads fail closed. A missing secret
+// or version fails without side effects.
 func (a *Adaptor) DeleteVersion(ctx context.Context, ref secret.Ref, version string) error {
 	if err := validateRef(ref); err != nil {
 		return err

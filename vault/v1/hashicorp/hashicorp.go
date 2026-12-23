@@ -2,7 +2,7 @@
 // secrets engine.
 //
 // Payloads are opaque envelope ciphertext: Get returns the stored bytes
-// verbatim and Put writes the bytes handed over by the Hub without
+// verbatim and Put/Rotate write the bytes handed over by the Hub without
 // interpreting them. The base64 encoding in the Vault "value" field only
 // preserves arbitrary binary payloads across Vault's JSON API.
 package hashicorp
@@ -33,8 +33,10 @@ const DefaultMount = "secret"
 // Sentinel errors returned by the adaptor.
 var (
 	// ErrNotFound is wrapped when a secret or pinned version does not exist
-	// (or has been deleted, destroyed, or expired).
-	ErrNotFound = errors.New("vault: secret not found")
+	// (or has been deleted, destroyed, or expired). It also wraps
+	// secret.ErrSecretNotFound so the Hub can distinguish an absent key from
+	// an operational failure.
+	ErrNotFound = fmt.Errorf("vault: secret not found: %w", secret.ErrSecretNotFound)
 	// ErrInvalidRef is returned for an invalid key, version, or mount path.
 	ErrInvalidRef = errors.New("vault: invalid ref")
 	// ErrInvalidPayload is returned when a stored KV v2 entry does not have
@@ -53,9 +55,10 @@ type Config struct {
 	Token string
 	// TokenFunc optionally supplies a token for each request. Use it with
 	// short-lived or renewable tokens: the adaptor calls it for every Get,
-	// Version, and Put and applies the returned token to a per-call client
-	// clone without mutating shared client state. Returning an error or an
-	// empty/whitespace token fails the operation before contacting Vault.
+	// Put, Rotate, ListVersions, and DeleteVersion and applies the returned
+	// token to a per-call client clone without mutating shared client state.
+	// Returning an error or an empty/whitespace token fails the operation
+	// before contacting Vault.
 	TokenFunc func(ctx context.Context) (string, error)
 	// Namespace is the optional Vault Enterprise namespace.
 	Namespace string
@@ -64,22 +67,14 @@ type Config struct {
 	// HTTPClient overrides the SDK HTTP client (for example for custom TLS,
 	// proxies, or tests).
 	HTTPClient *http.Client
-	// RetentionPolicy declares this module adaptor's Hub-enforced version
-	// retention policy (KeepVersions count and/or MaxAge TTL). Zero disables
-	// Hub pruning (fail-safe); the Hub evaluates and deletes through the
-	// Pruner primitives, never via Vault engine metadata.
-	RetentionPolicy secret.RetentionPolicy
 }
 
 // Adaptor is a secret backend adaptor for HashiCorp Vault KV v2.
-// It implements secret.Adaptor, secret.Versioner, secret.Writer, and
-// secret.Pruner. It does not implement Watcher or Rotator: KV v2 has no
-// native push notifications and does not generate rotated values itself.
+// It implements secret.Adaptor and secret.VersionStore.
 type Adaptor struct {
-	client          *vault.Client
-	mount           string
-	tokenFunc       func(ctx context.Context) (string, error)
-	retentionPolicy secret.RetentionPolicy
+	client    *vault.Client
+	mount     string
+	tokenFunc func(ctx context.Context) (string, error)
 }
 
 // New constructs a Vault KV v2 adaptor.
@@ -107,10 +102,9 @@ func New(cfg Config) (*Adaptor, error) {
 		client.ClearNamespace()
 	}
 	return &Adaptor{
-		client:          client,
-		mount:           mount,
-		tokenFunc:       cfg.TokenFunc,
-		retentionPolicy: cfg.RetentionPolicy,
+		client:    client,
+		mount:     mount,
+		tokenFunc: cfg.TokenFunc,
 	}, nil
 }
 
@@ -120,7 +114,8 @@ func (a *Adaptor) Name() string { return RegistryName }
 // Get implements secret.Adaptor. It reads the latest version when
 // ref.Version is empty, or the explicitly pinned KV v2 version otherwise.
 // A missing/deleted/destroyed version returns a nil payload and an error
-// wrapping ErrNotFound; it never falls back to the latest version.
+// wrapping ErrNotFound (and secret.ErrSecretNotFound); it never falls back
+// to the latest version.
 func (a *Adaptor) Get(ctx context.Context, ref secret.Ref) ([]byte, error) {
 	if err := validateRef(ref); err != nil {
 		return nil, err
@@ -171,45 +166,52 @@ func (a *Adaptor) Get(ctx context.Context, ref secret.Ref) ([]byte, error) {
 	return payload, nil
 }
 
-// Version implements secret.Versioner. It reads the secret metadata and
-// returns data.current_version as a decimal string. It intentionally ignores
-// ref.Version and always reports the backend's current version, which is what
-// Hub polling compares across reads.
-func (a *Adaptor) Version(ctx context.Context, ref secret.Ref) (string, error) {
-	if err := validateRef(ref); err != nil {
+// Put implements secret.Adaptor for initial creation of ref. It writes a new
+// KV v2 version with the envelope ciphertext stored byte-identically as
+// base64 in the "value" field. Previous versions are never deleted or
+// modified.
+func (a *Adaptor) Put(ctx context.Context, ref secret.Ref, value *secret.Buffer) error {
+	_, err := a.writeSealed(ctx, ref, value, "put")
+	return err
+}
+
+// Rotate implements secret.Adaptor. It writes the envelope ciphertext as a
+// new KV v2 version and returns the version ID created by Vault. Previous
+// versions are never deleted or modified.
+func (a *Adaptor) Rotate(ctx context.Context, ref secret.Ref, value *secret.Buffer) (string, error) {
+	version, err := a.writeSealed(ctx, ref, value, "rotate")
+	if err != nil {
 		return "", err
 	}
+	if version != "" {
+		return version, nil
+	}
+	// Some Vault-compatible servers omit data.version on write responses;
+	// fall back to reading current_version from metadata.
 	client, err := a.clientFor(ctx)
 	if err != nil {
 		return "", err
 	}
 	resp, err := client.Logical().ReadWithContext(ctx, a.path("metadata", ref.Key))
 	if err != nil {
-		return "", a.wrapError("version", ref, err)
+		return "", a.wrapError("rotate", ref, err)
 	}
 	if resp == nil || resp.Data == nil {
-		return "", fmt.Errorf("%w: vault: version %q", ErrNotFound, ref.Key)
+		return "", fmt.Errorf("vault: rotate %q: backend returned no version metadata", ref.Key)
 	}
-	current, ok := resp.Data["current_version"]
+	current, ok := positiveInt(resp.Data["current_version"])
 	if !ok {
-		return "", fmt.Errorf("%w: vault: version %q: missing current_version", ErrInvalidPayload, ref.Key)
+		return "", fmt.Errorf("%w: vault: rotate %q: invalid current_version %v", ErrInvalidPayload, ref.Key, resp.Data["current_version"])
 	}
-	version, ok := positiveInt(current)
-	if !ok {
-		return "", fmt.Errorf("%w: vault: version %q: invalid current_version %v", ErrInvalidPayload, ref.Key, current)
-	}
-	return strconv.Itoa(version), nil
+	return strconv.Itoa(current), nil
 }
 
-// Put implements secret.Writer. It writes a new KV v2 version with the
-// envelope ciphertext stored byte-identically as base64 in the "value" field.
-// Previous versions are never deleted or modified.
-func (a *Adaptor) Put(ctx context.Context, ref secret.Ref, value *secret.Buffer) error {
+func (a *Adaptor) writeSealed(ctx context.Context, ref secret.Ref, value *secret.Buffer, op string) (string, error) {
 	if err := validateRef(ref); err != nil {
-		return err
+		return "", err
 	}
 	if value == nil || value.IsDestroyed() {
-		return secret.ErrBufferDestroyed
+		return "", secret.ErrBufferDestroyed
 	}
 	var payload []byte
 	if err := value.Reveal(func(raw []byte) error {
@@ -217,7 +219,7 @@ func (a *Adaptor) Put(ctx context.Context, ref secret.Ref, value *secret.Buffer)
 		payload = append([]byte(nil), raw...)
 		return nil
 	}); err != nil {
-		return err
+		return "", err
 	}
 	defer clear(payload)
 
@@ -227,7 +229,7 @@ func (a *Adaptor) Put(ctx context.Context, ref secret.Ref, value *secret.Buffer)
 
 	client, err := a.clientFor(ctx)
 	if err != nil {
-		return err
+		return "", err
 	}
 	resp, err := client.Logical().WriteWithContext(ctx, a.path("data", ref.Key), map[string]interface{}{
 		"data": map[string]interface{}{
@@ -235,12 +237,17 @@ func (a *Adaptor) Put(ctx context.Context, ref secret.Ref, value *secret.Buffer)
 		},
 	})
 	if err != nil {
-		return a.wrapError("put", ref, err)
+		return "", a.wrapError(op, ref, err)
 	}
 	if resp == nil {
-		return fmt.Errorf("vault: put %q: backend returned an empty response", ref.Key)
+		return "", fmt.Errorf("vault: %s %q: backend returned an empty response", op, ref.Key)
 	}
-	return nil
+	if resp.Data != nil {
+		if version, ok := positiveInt(resp.Data["version"]); ok {
+			return strconv.Itoa(version), nil
+		}
+	}
+	return "", nil
 }
 
 // clientFor returns the base client for static-token configurations, or a
@@ -264,16 +271,11 @@ func (a *Adaptor) clientFor(ctx context.Context) (*vault.Client, error) {
 	return client, nil
 }
 
-// RetentionPolicy implements secret.Pruner, returning the policy this module
-// adaptor declares for Hub-enforced version retention.
-func (a *Adaptor) RetentionPolicy() secret.RetentionPolicy {
-	return a.retentionPolicy
-}
-
-// ListVersions implements secret.Pruner. It reads KV v2 metadata and reports
-// the versions of ref with their creation times, oldest first, omitting
-// versions that are already deleted (deletion_time set) or destroyed. A
-// missing secret returns a nil slice and an error wrapping ErrNotFound.
+// ListVersions implements secret.VersionStore. It reads KV v2 metadata and
+// reports the versions of ref with their creation times, oldest first,
+// omitting versions that are already deleted (deletion_time set) or destroyed.
+// A missing secret returns a nil slice and an error wrapping ErrNotFound (and
+// secret.ErrSecretNotFound).
 // Versions without a parsable creation time are reported with a zero
 // CreatedAt (the Hub treats unknown age as unexpired, fail-safe).
 func (a *Adaptor) ListVersions(ctx context.Context, ref secret.Ref) ([]secret.VersionInfo, error) {
@@ -329,9 +331,10 @@ func (a *Adaptor) ListVersions(ctx context.Context, ref secret.Ref) ([]secret.Ve
 	return out, nil
 }
 
-// DeleteVersion implements secret.Pruner via the KV v2 soft-delete endpoint,
-// so a mistaken retention window stays recoverable until the backend destroys
-// the version. Unknown or already-deleted versions fail without side effects.
+// DeleteVersion implements secret.VersionStore via the KV v2 soft-delete
+// endpoint, so a mistaken retention window stays recoverable until the
+// backend destroys the version. Unknown or already-deleted versions fail
+// without side effects.
 func (a *Adaptor) DeleteVersion(ctx context.Context, ref secret.Ref, version string) error {
 	if err := validateRef(ref); err != nil {
 		return err

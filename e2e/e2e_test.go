@@ -272,14 +272,17 @@ func writeKeyFile(t *testing.T, dir, name string) (string, []byte) {
 }
 
 type testEnv struct {
-	hub   *secret.Hub
-	vault *hashicorp.Adaptor
-	fake  *adaptortest.FakeAdaptor
-	store *fakeVault
-	prov1 *secret.FileKeyProvider
-	prov2 *secret.FileKeyProvider
-	key1  []byte
-	key2  []byte
+	hub          *secret.Hub
+	verifyHub    *secret.Hub
+	vault        *hashicorp.Adaptor
+	fake         *adaptortest.FakeAdaptor
+	store        *fakeVault
+	prov1        *secret.FileKeyProvider
+	prov2        *secret.FileKeyProvider
+	key1         []byte
+	key2         []byte
+	signRunner   secret.OpRunner
+	verifyRunner secret.OpRunner
 }
 
 func newTestEnv(t *testing.T) *testEnv {
@@ -307,31 +310,59 @@ func newTestEnv(t *testing.T) *testEnv {
 	}
 	fakeAdaptor := adaptortest.NewFakeAdaptor("fake")
 
-	hub, err := secret.New(secret.WithKeyProvider(prov1))
+	// The signer and verifier share one logical Ref (the HMAC key), and M7
+	// enforces exclusive Ref ownership per Hub. Run them as separate Hubs
+	// sharing the same vault and envelope key provider.
+	signHub, err := secret.New(secret.WithKeyProvider(prov1))
 	if err != nil {
-		t.Fatalf("secret.New: %v", err)
+		t.Fatalf("secret.New sign hub: %v", err)
 	}
-	t.Cleanup(func() { _ = hub.Close() })
-	for _, step := range []func() error{
-		func() error { return hub.Register(vaultAdaptor) },
-		func() error { return hub.Register(fakeAdaptor) },
-		func() error { return hub.RegisterOp(jwt.SignOp{}) },
-		func() error { return hub.RegisterOp(jwt.VerifyOp{}) },
-		func() error { return hub.SetDefault(hashicorp.RegistryName) },
-	} {
-		if err := step(); err != nil {
-			t.Fatalf("hub setup: %v", err)
-		}
+	t.Cleanup(func() { _ = signHub.Close() })
+	if err := signHub.Register(vaultAdaptor); err != nil {
+		t.Fatalf("sign hub Register(vault): %v", err)
 	}
+	if err := signHub.Register(fakeAdaptor); err != nil {
+		t.Fatalf("sign hub Register(fake): %v", err)
+	}
+	if err := signHub.SetDefault(hashicorp.RegistryName); err != nil {
+		t.Fatalf("sign hub SetDefault: %v", err)
+	}
+	signRunner, err := signHub.RegisterOp(jwt.SignOp{})
+	if err != nil {
+		t.Fatalf("sign hub RegisterOp(SignOp): %v", err)
+	}
+
+	verifyHub, err := secret.New(
+		secret.WithKeyProvider(prov1),
+		secret.WithCache(0, 0),
+	)
+	if err != nil {
+		t.Fatalf("secret.New verify hub: %v", err)
+	}
+	t.Cleanup(func() { _ = verifyHub.Close() })
+	if err := verifyHub.Register(vaultAdaptor); err != nil {
+		t.Fatalf("verify hub Register(vault): %v", err)
+	}
+	if err := verifyHub.SetDefault(hashicorp.RegistryName); err != nil {
+		t.Fatalf("verify hub SetDefault: %v", err)
+	}
+	verifyRunner, err := verifyHub.RegisterOp(jwt.VerifyOp{})
+	if err != nil {
+		t.Fatalf("verify hub RegisterOp(VerifyOp): %v", err)
+	}
+
 	return &testEnv{
-		hub:   hub,
-		vault: vaultAdaptor,
-		fake:  fakeAdaptor,
-		store: store,
-		prov1: prov1,
-		prov2: prov2,
-		key1:  key1,
-		key2:  key2,
+		hub:          signHub,
+		verifyHub:    verifyHub,
+		vault:        vaultAdaptor,
+		fake:         fakeAdaptor,
+		store:        store,
+		prov1:        prov1,
+		prov2:        prov2,
+		key1:         key1,
+		key2:         key2,
+		signRunner:   signRunner,
+		verifyRunner: verifyRunner,
 	}
 }
 
@@ -344,38 +375,113 @@ func staticGenerator(material []byte) secret.Generator {
 	}
 }
 
-func (e *testEnv) execute(t *testing.T, ref secret.Ref, op string, in []byte) []byte {
+// newOpHub creates an isolated Hub with a single module adaptor, sharing the
+// vault/fake adaptor and envelope key provider with the main test environment.
+func newOpHub(t *testing.T, env *testEnv, adaptor secret.Adaptor, defaultName string, op secret.OpAdaptor) secret.OpRunner {
 	t.Helper()
-	out, err := e.hub.Execute(context.Background(), ref, op, in)
+	hub, err := secret.New(
+		secret.WithKeyProvider(env.prov1),
+		secret.WithCache(0, 0),
+	)
 	if err != nil {
-		t.Fatalf("Execute(%s, %s): %v", ref.Adaptor, op, err)
+		t.Fatalf("secret.New op hub: %v", err)
 	}
-	return out
+	t.Cleanup(func() { _ = hub.Close() })
+	if err := hub.Register(adaptor); err != nil {
+		t.Fatalf("op hub Register: %v", err)
+	}
+	if err := hub.SetDefault(defaultName); err != nil {
+		t.Fatalf("op hub SetDefault: %v", err)
+	}
+	runner, err := hub.RegisterOp(op)
+	if err != nil {
+		t.Fatalf("op hub RegisterOp(%s): %v", op.Name(), err)
+	}
+	return runner
 }
 
-func (e *testEnv) sign(t *testing.T, ref secret.Ref, claims []byte) []byte {
+func executeCall(t *testing.T, runner secret.OpRunner, in []byte) (secret.OpResult, error) {
 	t.Helper()
-	token := e.execute(t, ref, jwt.SignOpName, claims)
+	call := secret.NewOpCall(context.Background(), in)
+	if err := runner.Exec(call); err != nil {
+		return secret.OpResult{}, err
+	}
+	var (
+		res    secret.OpResult
+		outErr error
+	)
+	call.WatchResult(func(r secret.OpResult, err error) {
+		res = r
+		outErr = err
+	})
+	if outErr != nil {
+		return secret.OpResult{}, outErr
+	}
+	return res, nil
+}
+
+func (e *testEnv) execute(t *testing.T, runner secret.OpRunner, in []byte) secret.OpResult {
+	t.Helper()
+	res, err := executeCall(t, runner, in)
+	if err != nil {
+		t.Fatalf("Exec: %v", err)
+	}
+	return res
+}
+
+func (e *testEnv) sign(t *testing.T, claims []byte) []byte {
+	t.Helper()
+	res := e.execute(t, e.signRunner, claims)
+	token := res.Out
 	if !bytes.HasPrefix(token, []byte("eyJ")) {
 		t.Fatalf("sign result does not look like a compact JWT: %q", token)
 	}
 	return token
 }
 
-func (e *testEnv) verify(t *testing.T, ref secret.Ref, token, wantPayload []byte) {
+func (e *testEnv) verify(t *testing.T, token, wantPayload []byte) {
 	t.Helper()
-	got := e.execute(t, ref, jwt.VerifyOpName, token)
-	if !bytes.Equal(got, wantPayload) {
-		t.Fatalf("verify payload = %s, want %s", got, wantPayload)
+	res := e.execute(t, e.verifyRunner, token)
+	if !bytes.Equal(res.Out, wantPayload) {
+		t.Fatalf("verify payload = %s, want %s", res.Out, wantPayload)
 	}
 }
 
-func (e *testEnv) verifyInvalid(t *testing.T, ref secret.Ref, token []byte) {
+func (e *testEnv) verifyInvalid(t *testing.T, token []byte) {
 	t.Helper()
-	got := e.execute(t, ref, jwt.VerifyOpName, token)
-	if !bytes.Contains(got, []byte(`"valid":false`)) {
-		t.Fatalf("verify result = %s, want valid:false", got)
+	res := e.execute(t, e.verifyRunner, token)
+	if !bytes.Contains(res.Out, []byte(`"valid":false`)) {
+		t.Fatalf("verify result = %s, want valid:false", res.Out)
 	}
+}
+
+func signWithKey(t *testing.T, key, claims []byte) []byte {
+	t.Helper()
+	buf, err := secret.NewBuffer(bytes.Clone(key))
+	if err != nil {
+		t.Skipf("locked memory unavailable: %v", err)
+	}
+	defer func() { _ = buf.Destroy() }()
+	token, err := (jwt.SignOp{}).Run(context.Background(), buf, claims)
+	if err != nil {
+		t.Fatalf("SignOp.Run: %v", err)
+	}
+	return token
+}
+
+// customVerifyOp wraps jwt.VerifyOp with an explicit Ref (and Name) so tests
+// can target a pinned version or a non-default secret key without modifying
+// the public JWT adaptor's default Ref.
+type customVerifyOp struct {
+	jwt.VerifyOp
+	name    string
+	key     string
+	version string
+}
+
+func (o customVerifyOp) Name() string { return o.name }
+func (o customVerifyOp) Ref() secret.Ref {
+	return secret.Ref{Key: o.key, Version: o.version}
 }
 
 // keyLenProbe is a test-only module adaptor that records the plaintext length
@@ -387,6 +493,15 @@ type keyLenProbe struct {
 }
 
 func (p *keyLenProbe) Name() string { return "e2e-key-len-probe" }
+func (p *keyLenProbe) Ref() secret.Ref {
+	return secret.Ref{Key: jwt.DefaultRefKey}
+}
+func (p *keyLenProbe) SecretSpec() secret.SecretSpec {
+	return secret.SecretSpec{EntropyBits: 256, Format: secret.SecretFormatRaw}
+}
+func (p *keyLenProbe) Lifecycle() secret.LifecyclePolicy {
+	return secret.LifecyclePolicy{MaxKeep: 1}
+}
 
 // Run implements secret.OpAdaptor. It only stores the plaintext length and
 // returns a fixed finished result; the material never leaves the buffer.
@@ -415,32 +530,28 @@ func (p *keyLenProbe) sawPlaintextLen() int {
 }
 
 // TestEndToEndRotateForUsesModuleSecretSpec proves the real jwt module's
-// SecretSpecProvider declaration drives hub.RotateFor/RotateForOps against
-// the real HashiCorp vault: rotations without an explicit generator produce
-// a 256-bit raw HMAC key (32 bytes), usable end to end by both JWT ops.
+// mandatory SecretSpec drives hub.RotateFor against the real HashiCorp vault:
+// rotations without an explicit generator produce a 256-bit raw HMAC key
+// (32 bytes), usable end to end by both JWT ops.
 func TestEndToEndRotateForUsesModuleSecretSpec(t *testing.T) {
 	env := newTestEnv(t)
 	ctx := context.Background()
-	key := "jwt/spec-key"
+	key := jwt.DefaultRefKey
 	ref := secret.Ref{Adaptor: hashicorp.RegistryName, Key: key}
 
-	// newTestEnv registers jwt.SignOp/VerifyOp via hub.RegisterOp; the Hub
-	// validated their declared SecretSpec fail-closed during setup.
 	probe := &keyLenProbe{}
-	if err := env.hub.RegisterOp(probe); err != nil {
-		t.Fatalf("RegisterOp(probe): %v", err)
-	}
+	probeRunner := newOpHub(t, env, env.vault, hashicorp.RegistryName, probe)
 
 	// Rotating for the sign op without a generator must honor the module's
-	// declared spec: 256 bits of raw entropy.
-	if err := env.hub.RotateFor(ctx, ref, jwt.SignOpName, hashicorp.RegistryName); err != nil {
+	// declared spec: 256 bits of raw entropy, written via initial Put.
+	if err := env.hub.RotateFor(ctx, jwt.SignOpName, hashicorp.RegistryName); err != nil {
 		t.Fatalf("RotateFor(%s): %v", jwt.SignOpName, err)
 	}
 	if got := env.store.versionCount(key); got != 1 {
 		t.Fatalf("version count after RotateFor = %d, want 1", got)
 	}
-	if _, err := env.hub.Execute(ctx, ref, probe.Name(), nil); err != nil {
-		t.Fatalf("Execute probe after RotateFor: %v", err)
+	if _, err := executeCall(t, probeRunner, nil); err != nil {
+		t.Fatalf("execute probe after RotateFor: %v", err)
 	}
 	if got := probe.sawPlaintextLen(); got != 32 {
 		t.Fatalf("stored secret len = %d, want 32 (256-bit raw spec of %s)", got, jwt.SignOpName)
@@ -448,39 +559,48 @@ func TestEndToEndRotateForUsesModuleSecretSpec(t *testing.T) {
 
 	// The spec-shaped key signs and verifies end to end.
 	claims := []byte(`{"sub":"spec-probe"}`)
-	token := env.sign(t, ref, claims)
-	env.verify(t, ref, token, claims)
+	token := env.sign(t, claims)
+	env.verify(t, token, claims)
 
-	// RotateForOps reconciles both JWT ops (identical specs compose) and
-	// writes the next version with the same declared shape.
-	if err := env.hub.RotateForOps(ctx, ref, []string{jwt.SignOpName, jwt.VerifyOpName}, hashicorp.RegistryName); err != nil {
-		t.Fatalf("RotateForOps: %v", err)
+	// A second RotateFor writes a replacement version through Adaptor.Rotate.
+	if err := env.hub.RotateFor(ctx, jwt.SignOpName, hashicorp.RegistryName); err != nil {
+		t.Fatalf("second RotateFor(%s): %v", jwt.SignOpName, err)
 	}
 	if got := env.store.versionCount(key); got != 2 {
-		t.Fatalf("version count after RotateForOps = %d, want 2", got)
+		t.Fatalf("version count after second RotateFor = %d, want 2", got)
 	}
-	if _, err := env.hub.Execute(ctx, ref, probe.Name(), nil); err != nil {
-		t.Fatalf("Execute probe after RotateForOps: %v", err)
+	if _, err := executeCall(t, probeRunner, nil); err != nil {
+		t.Fatalf("execute probe after second RotateFor: %v", err)
 	}
 	if got := probe.sawPlaintextLen(); got != 32 {
-		t.Fatalf("stored secret len after RotateForOps = %d, want 32", got)
+		t.Fatalf("stored secret len after second RotateFor = %d, want 32", got)
 	}
 
 	// The old token fails against the rotated latest key, but still verifies
 	// through the explicit old-version ref (grace period dual-ref pattern).
-	env.verifyInvalid(t, ref, token)
-	oldRef := ref
-	oldRef.Version = "1"
-	env.verify(t, oldRef, token, claims)
+	env.verifyInvalid(t, token)
+	pinnedRunner := newOpHub(t, env, env.vault, hashicorp.RegistryName, customVerifyOp{
+		name:    "e2e-pinned-verify",
+		key:     key,
+		version: "1",
+	})
+	res, err := executeCall(t, pinnedRunner, token)
+	if err != nil {
+		t.Fatalf("pinned verify v1: %v", err)
+	}
+	if !bytes.Equal(res.Out, claims) {
+		t.Fatalf("pinned verify payload = %s, want %s", res.Out, claims)
+	}
 
 	// Unknown op names fail closed and name the offending entry.
-	err := env.hub.RotateFor(ctx, ref, "ghost-op")
+	err = env.hub.RotateFor(ctx, "ghost-op")
 	if !errors.Is(err, secret.ErrOpNotFound) {
 		t.Fatalf("RotateFor(ghost-op) error = %v, want ErrOpNotFound", err)
 	}
 	if !strings.Contains(err.Error(), `"ghost-op"`) {
 		t.Fatalf("RotateFor error should name the unknown op, got %v", err)
 	}
+	_ = ref
 }
 
 func nextEvent(t *testing.T, events <-chan secret.Event) secret.Event {
@@ -497,58 +617,61 @@ func nextEvent(t *testing.T, events <-chan secret.Event) secret.Event {
 func TestEndToEndRotateJWTGraceAndDurationRewrap(t *testing.T) {
 	env := newTestEnv(t)
 	ctx := context.Background()
-	key := "jwt/hmac-key"
+	key := jwt.DefaultRefKey
 	ref := secret.Ref{Adaptor: hashicorp.RegistryName, Key: key}
 
 	events := make(chan secret.Event, 8)
 	unsub := env.hub.Subscribe(ref, func(ev secret.Event) { events <- ev })
 	defer unsub()
 
-	// Provision the first HMAC key through Hub.Rotate -> Writer.Put.
+	// Provision the first HMAC key through Hub.RotateFor -> initial Put.
 	claims1 := []byte(`{"sub":"legacy-client","iat":1516239022}`)
-	if err := env.hub.Rotate(ctx, ref, staticGenerator(env.key1), hashicorp.RegistryName); err != nil {
-		t.Fatalf("initial Rotate: %v", err)
+	if err := env.hub.RotateFor(ctx, jwt.SignOpName, hashicorp.RegistryName); err != nil {
+		t.Fatalf("initial RotateFor: %v", err)
 	}
 	ev1 := nextEvent(t, events)
 	if ev1.Ref.Adaptor != hashicorp.RegistryName || ev1.Ref.Key != key ||
 		ev1.NewVersion != "1" || ev1.Reason != secret.EventRotatePush {
 		t.Fatalf("initial event = %+v", ev1)
 	}
-	if v, err := env.vault.Version(ctx, ref); err != nil || v != "1" {
-		t.Fatalf("Version after initial Rotate = (%q, %v), want \"1\"", v, err)
-	}
 
-	token1 := env.sign(t, ref, claims1)
+	token1 := env.sign(t, claims1)
 	if bytes.Contains(token1, env.key1) {
 		t.Fatal("signed JWT leaked raw HMAC key bytes")
 	}
-	env.verify(t, ref, token1, claims1)
+	env.verify(t, token1, claims1)
 
 	// Rotate the HMAC value: new version, event, grace reads of the old key.
 	claims2 := []byte(`{"sub":"new-client","iat":1516239023}`)
-	if err := env.hub.Rotate(ctx, ref, staticGenerator(env.key2), hashicorp.RegistryName); err != nil {
-		t.Fatalf("second Rotate: %v", err)
+	if err := env.hub.RotateFor(ctx, jwt.SignOpName, hashicorp.RegistryName); err != nil {
+		t.Fatalf("second RotateFor: %v", err)
 	}
 	ev2 := nextEvent(t, events)
 	if ev2.OldVersion != "1" || ev2.NewVersion != "2" || ev2.Reason != secret.EventRotatePush {
 		t.Fatalf("second event = %+v, want old=1 new=2 rotate-push", ev2)
 	}
-	if v, err := env.vault.Version(ctx, ref); err != nil || v != "2" {
-		t.Fatalf("Version after second Rotate = (%q, %v), want \"2\"", v, err)
-	}
 	if got := env.store.versionCount(key); got != 2 {
 		t.Fatalf("backend version count = %d, want 2 (old version retained)", got)
 	}
 
-	token2 := env.sign(t, ref, claims2)
-	env.verify(t, ref, token2, claims2)
+	token2 := env.sign(t, claims2)
+	env.verify(t, token2, claims2)
 
 	// Latest key rejects the legacy token; dual-ref with the pinned old
 	// version verifies it while the backend still retains version 1.
-	env.verifyInvalid(t, ref, token1)
-	oldRef := ref
-	oldRef.Version = "1"
-	env.verify(t, oldRef, token1, claims1)
+	env.verifyInvalid(t, token1)
+	pinnedRunner := newOpHub(t, env, env.vault, hashicorp.RegistryName, customVerifyOp{
+		name:    "e2e-pinned-verify",
+		key:     key,
+		version: "1",
+	})
+	res, err := executeCall(t, pinnedRunner, token1)
+	if err != nil {
+		t.Fatalf("pinned verify v1: %v", err)
+	}
+	if !bytes.Equal(res.Out, claims1) {
+		t.Fatalf("pinned verify payload = %s, want %s", res.Out, claims1)
+	}
 
 	// Rewrap envelope key k1 -> k2 with a bounded dual-read window.
 	window := 2 * time.Second
@@ -566,14 +689,19 @@ func TestEndToEndRotateJWTGraceAndDurationRewrap(t *testing.T) {
 	started := time.Now()
 
 	// Latest cached entry is now sealed under k2 and remains usable.
-	env.verify(t, ref, token2, claims2)
-
-	// During the window, refreshing the pinned old version reads a k1-sealed
-	// envelope from the backend and Hub dual-reads it with the retired key.
-	if _, err := env.hub.Refresh(ctx, oldRef); err != nil {
-		t.Fatalf("Refresh oldRef during window: %v", err)
+	tokenAfterRewrap := env.sign(t, claims2)
+	if !bytes.HasPrefix(tokenAfterRewrap, []byte("eyJ")) {
+		t.Fatalf("sign after rewrap returned %q", tokenAfterRewrap)
 	}
-	env.verify(t, oldRef, token1, claims1)
+
+	// During the window, refreshing re-pulls the k1-sealed backend envelope;
+	// the Hub dual-reads it with the retired key.
+	if _, err := env.hub.Refresh(ctx, ref); err != nil {
+		t.Fatalf("Refresh during window: %v", err)
+	}
+	if _, err := executeCall(t, env.signRunner, claims2); err != nil {
+		t.Fatalf("execute during dual-read window: %v", err)
+	}
 	if elapsed := time.Since(started); elapsed >= window {
 		t.Fatalf("window assertions took %v, already past %v window", elapsed, window)
 	}
@@ -581,11 +709,11 @@ func TestEndToEndRotateJWTGraceAndDurationRewrap(t *testing.T) {
 	// After the window expires, the retired envelope key is wiped: the old
 	// backend version is still present, but Hub must fail closed.
 	time.Sleep(window - time.Since(started) + 250*time.Millisecond)
-	if _, err := env.hub.Refresh(ctx, oldRef); err != nil {
-		t.Fatalf("Refresh oldRef after window: %v", err)
+	if _, err := env.hub.Refresh(ctx, ref); err != nil {
+		t.Fatalf("Refresh after window: %v", err)
 	}
-	if out, err := env.hub.Execute(ctx, oldRef, jwt.VerifyOpName, token1); !errors.Is(err, secret.ErrKeyNotFound) || out != nil {
-		t.Fatalf("Execute oldRef after window = (%s, %v), want nil + ErrKeyNotFound", out, err)
+	if out, err := executeCall(t, env.signRunner, claims2); !errors.Is(err, secret.ErrKeyNotFound) || out.Out != nil {
+		t.Fatalf("execute after window = (%s, %v), want nil + ErrKeyNotFound", out.Out, err)
 	}
 	if got := env.store.versionCount(key); got != 2 {
 		t.Fatalf("backend version count after rewrap = %d, want 2 (rewrap never deletes versions)", got)
@@ -595,39 +723,43 @@ func TestEndToEndRotateJWTGraceAndDurationRewrap(t *testing.T) {
 func TestEndToEndRelayVaultAndFakeAdaptor(t *testing.T) {
 	env := newTestEnv(t)
 	ctx := context.Background()
+	key := jwt.DefaultRefKey
 
 	// Direction 1: vault adaptor -> upstream fake adaptor.
-	srcKey := "relay/vault-to-fake"
-	srcRef := secret.Ref{Adaptor: hashicorp.RegistryName, Key: srcKey}
-	if err := env.hub.Rotate(ctx, srcRef, staticGenerator(env.key1), hashicorp.RegistryName); err != nil {
-		t.Fatalf("Rotate source vault: %v", err)
+	srcRef := secret.Ref{Adaptor: hashicorp.RegistryName, Key: key}
+	if err := env.hub.RotateFor(ctx, jwt.SignOpName, hashicorp.RegistryName); err != nil {
+		t.Fatalf("RotateFor source vault: %v", err)
 	}
 	claims1 := []byte(`{"sub":"relay-from-vault"}`)
-	token1 := env.sign(t, srcRef, claims1)
+	token1 := env.sign(t, claims1)
 
-	sourceBlob, err := env.hub.Envelope(ctx, srcRef)
+	sourceBlob, err := env.vault.Get(ctx, srcRef)
 	if err != nil {
-		t.Fatalf("Envelope source vault: %v", err)
+		t.Fatalf("Get source vault: %v", err)
 	}
 	if !bytes.HasPrefix(sourceBlob, []byte("spa1|")) {
 		t.Fatalf("source backend did not store a spa1 envelope: %q", sourceBlob)
 	}
-	if bytes.Contains(sourceBlob, env.key1) {
-		t.Fatal("backend envelope contains raw HMAC plaintext")
-	}
 
-	dstRef := secret.Ref{Adaptor: "fake", Key: srcKey}
+	dstRef := secret.Ref{Adaptor: "fake", Key: key}
 	if err := env.hub.Relay(ctx, srcRef, dstRef); err != nil {
 		t.Fatalf("Relay vault -> fake: %v", err)
 	}
-	relayedBlob, fakeVersion, ok := env.fake.LatestRaw(srcKey)
+	relayedBlob, fakeVersion, ok := env.fake.LatestRaw(key)
 	if !ok || fakeVersion == "" {
 		t.Fatalf("fake destination missing relayed secret (ok=%v version=%q)", ok, fakeVersion)
 	}
 	if !bytes.Equal(relayedBlob, sourceBlob) {
 		t.Fatal("Relay did not copy the opaque ciphertext byte-identically")
 	}
-	env.verify(t, dstRef, token1, claims1)
+	fakeVerifyRunner := newOpHub(t, env, env.fake, "fake", jwt.VerifyOp{})
+	res, err := executeCall(t, fakeVerifyRunner, token1)
+	if err != nil {
+		t.Fatalf("verify at fake destination: %v", err)
+	}
+	if !bytes.Equal(res.Out, claims1) {
+		t.Fatalf("verify at fake destination payload = %s, want %s", res.Out, claims1)
+	}
 
 	// Direction 2: upstream fake adaptor -> vault adaptor.
 	fakeKey := "relay/fake-to-vault"
@@ -636,7 +768,7 @@ func TestEndToEndRelayVaultAndFakeAdaptor(t *testing.T) {
 		t.Fatalf("Rotate source fake: %v", err)
 	}
 	claims2 := []byte(`{"sub":"relay-from-fake"}`)
-	token2 := env.sign(t, fakeSrcRef, claims2)
+	token2 := signWithKey(t, env.key2, claims2)
 	fakeBlob, _, ok := env.fake.LatestRaw(fakeKey)
 	if !ok {
 		t.Fatal("fake source missing after Rotate")
@@ -646,34 +778,40 @@ func TestEndToEndRelayVaultAndFakeAdaptor(t *testing.T) {
 	if err := env.hub.Relay(ctx, fakeSrcRef, vaultDstRef); err != nil {
 		t.Fatalf("Relay fake -> vault: %v", err)
 	}
-	vaultBlob, err := env.hub.Envelope(ctx, vaultDstRef)
+	vaultBlob, err := env.vault.Get(ctx, vaultDstRef)
 	if err != nil {
-		t.Fatalf("Envelope destination vault: %v", err)
+		t.Fatalf("Get destination vault: %v", err)
 	}
 	if !bytes.Equal(vaultBlob, fakeBlob) {
 		t.Fatal("Relay to vault did not store the opaque ciphertext byte-identically")
 	}
-	env.verify(t, vaultDstRef, token2, claims2)
-	if v, err := env.vault.Version(ctx, vaultDstRef); err != nil || v != "1" {
-		t.Fatalf("Version on relayed vault secret = (%q, %v), want \"1\"", v, err)
+	relayVerifyRunner := newOpHub(t, env, env.vault, hashicorp.RegistryName, customVerifyOp{
+		name: "e2e-relay-verify",
+		key:  fakeKey,
+	})
+	res, err = executeCall(t, relayVerifyRunner, token2)
+	if err != nil {
+		t.Fatalf("verify relayed fake -> vault: %v", err)
+	}
+	if !bytes.Equal(res.Out, claims2) {
+		t.Fatalf("verify relayed payload = %s, want %s", res.Out, claims2)
+	}
+	versions, err := env.vault.ListVersions(ctx, vaultDstRef)
+	if err != nil || len(versions) != 1 || versions[0].ID != "1" {
+		t.Fatalf("ListVersions on relayed vault secret = (%+v, %v), want one version 1", versions, err)
 	}
 }
 
-// TestEndToEndHubPruneProtectsLatest exercises the upstream pruner contract
-// through the real HashiCorp adaptor: KeepVersions removes versions outside
-// the count window, MaxAge removes older versions, but the newest (latest)
-// version is always protected from age-based deletion even when every version
-// is older than MaxAge.
+// TestEndToEndHubPruneProtectsLatest exercises the upstream M7 lifecycle
+// policy through the real HashiCorp adaptor: the owning module's MaxKeep
+// removes versions outside the count window, GraceTTL removes older versions,
+// but the newest (latest) version is always protected.
 func TestEndToEndHubPruneProtectsLatest(t *testing.T) {
 	store, srv := newFakeVault(t, "e2e-vault-token")
 	adaptor, err := hashicorp.New(hashicorp.Config{
 		Address:    srv.URL,
 		Token:      "e2e-vault-token",
 		HTTPClient: srv.Client(),
-		RetentionPolicy: secret.RetentionPolicy{
-			KeepVersions: 2,
-			MaxAge:       time.Hour,
-		},
 	})
 	if err != nil {
 		t.Fatalf("hashicorp.New: %v", err)
@@ -686,22 +824,36 @@ func TestEndToEndHubPruneProtectsLatest(t *testing.T) {
 	if err := hub.Register(adaptor); err != nil {
 		t.Fatalf("hub.Register: %v", err)
 	}
+	if err := hub.SetDefault(hashicorp.RegistryName); err != nil {
+		t.Fatalf("hub.SetDefault: %v", err)
+	}
 
 	ctx := context.Background()
 	ref := secret.Ref{Adaptor: hashicorp.RegistryName, Key: "retention/prune-key"}
-	for _, payload := range []string{"v1", "v2", "v3"} {
+	module := adaptortest.NewFakeOpAdaptor("e2e-prune-module", nil).
+		SetRef(secret.Ref{Key: ref.Key}).
+		SetLifecycle(secret.LifecyclePolicy{MaxKeep: 2, GraceTTL: time.Hour})
+	if _, err := hub.RegisterOp(module); err != nil {
+		t.Fatalf("hub.RegisterOp(prune module): %v", err)
+	}
+
+	for i, payload := range []string{"v1", "v2", "v3"} {
 		buf, err := secret.NewBuffer([]byte(payload))
 		if err != nil {
 			t.Skipf("locked memory unavailable: %v", err)
 		}
-		putErr := adaptor.Put(ctx, ref, buf)
+		if i == 0 {
+			err = adaptor.Put(ctx, ref, buf)
+		} else {
+			_, err = adaptor.Rotate(ctx, ref, buf)
+		}
 		_ = buf.Destroy()
-		if putErr != nil {
-			t.Fatalf("Put(%s): %v", payload, putErr)
+		if err != nil {
+			t.Fatalf("write %s: %v", payload, err)
 		}
 	}
 
-	// All three versions are older than MaxAge, ordered oldest-first.
+	// All three versions are older than GraceTTL, ordered oldest-first.
 	base := time.Now().UTC().Add(-4 * time.Hour)
 	store.setCreatedAt(ref.Key, map[int]time.Time{
 		1: base,
@@ -730,17 +882,14 @@ func TestEndToEndHubPruneProtectsLatest(t *testing.T) {
 	}
 	oldRef := ref
 	oldRef.Version = "1"
-	if blob, err := adaptor.Get(ctx, oldRef); !errors.Is(err, hashicorp.ErrNotFound) || blob != nil {
-		t.Fatalf("Get pruned v1 = (%q, %v), want nil + ErrNotFound", blob, err)
+	if blob, err := adaptor.Get(ctx, oldRef); !errors.Is(err, hashicorp.ErrNotFound) || !errors.Is(err, secret.ErrSecretNotFound) || blob != nil {
+		t.Fatalf("Get pruned v1 = (%q, %v), want nil + ErrNotFound wrapping ErrSecretNotFound", blob, err)
 	}
 }
 
 var (
-	_ secret.Adaptor   = (*hashicorp.Adaptor)(nil)
-	_ secret.OpAdaptor = jwt.SignOp{}
-	_ secret.OpAdaptor = jwt.VerifyOp{}
-
-	// The real jwt ops declare their rotation requirements to the Hub.
-	_ secret.SecretSpecProvider = jwt.SignOp{}
-	_ secret.SecretSpecProvider = jwt.VerifyOp{}
+	_ secret.Adaptor      = (*hashicorp.Adaptor)(nil)
+	_ secret.VersionStore = (*hashicorp.Adaptor)(nil)
+	_ secret.OpAdaptor    = jwt.SignOp{}
+	_ secret.OpAdaptor    = jwt.VerifyOp{}
 )

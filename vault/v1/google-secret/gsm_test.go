@@ -335,6 +335,39 @@ func put(t *testing.T, a *Adaptor, ref secret.Ref, payload []byte) {
 	}
 }
 
+func rotate(t *testing.T, a *Adaptor, ref secret.Ref, payload []byte) string {
+	t.Helper()
+	buf, err := secret.NewBuffer(append([]byte(nil), payload...))
+	if err != nil {
+		t.Skipf("locked memory unavailable: %v", err)
+	}
+	defer func() { _ = buf.Destroy() }()
+	version, err := a.Rotate(context.Background(), ref, buf)
+	if err != nil {
+		t.Fatalf("Rotate(%q): %v", ref.Key, err)
+	}
+	return version
+}
+
+func mustBuffer(t *testing.T, payload []byte) *secret.Buffer {
+	t.Helper()
+	buf, err := secret.NewBuffer(append([]byte(nil), payload...))
+	if err != nil {
+		t.Skipf("locked memory unavailable: %v", err)
+	}
+	t.Cleanup(func() { _ = buf.Destroy() })
+	return buf
+}
+
+func mustList(t *testing.T, a *Adaptor, ref secret.Ref) []secret.VersionInfo {
+	t.Helper()
+	versions, err := a.ListVersions(context.Background(), ref)
+	if err != nil {
+		t.Fatalf("ListVersions(%q): %v", ref.Key, err)
+	}
+	return versions
+}
+
 func TestConformance(t *testing.T) {
 	a, _ := newTestAdaptor(t)
 	adaptortest.Conformance(t, a)
@@ -392,8 +425,8 @@ func TestPrunerListAndDelete(t *testing.T) {
 		t.Fatal("ListVersions on an absent key must fail")
 	} else if got != nil {
 		t.Fatal("ListVersions on an absent key must return a nil slice")
-	} else if !errors.Is(err, ErrNotFound) {
-		t.Fatalf("ListVersions absent err = %v, want ErrNotFound", err)
+	} else if !errors.Is(err, ErrNotFound) || !errors.Is(err, secret.ErrSecretNotFound) {
+		t.Fatalf("ListVersions absent err = %v, want ErrNotFound wrapping secret.ErrSecretNotFound", err)
 	}
 
 	// Numeric ordering survives double-digit versions: 1..13 ascending.
@@ -414,18 +447,27 @@ func TestPrunerListAndDelete(t *testing.T) {
 	}
 }
 
-func TestRetentionPolicyConfig(t *testing.T) {
-	a, err := New(context.Background(), Config{
-		ProjectID:       "test-project",
-		Client:          newFakeClient("test-project"),
-		RetentionPolicy: secret.RetentionPolicy{KeepVersions: 2, MaxAge: time.Hour},
-	})
+func TestRotateReturnsNewVersion(t *testing.T) {
+	a, _ := newTestAdaptor(t)
+	ref := secret.Ref{Adaptor: "gsm", Key: "rotate-key"}
+	put(t, a, ref, []byte("v1"))
+	v1, err := a.Rotate(context.Background(), ref, mustBuffer(t, []byte("v2")))
 	if err != nil {
-		t.Fatalf("New: %v", err)
+		t.Fatalf("Rotate: %v", err)
 	}
-	got := a.RetentionPolicy()
-	if got.KeepVersions != 2 || got.MaxAge != time.Hour {
-		t.Fatalf("RetentionPolicy = %+v, want keep=2 maxAge=1h", got)
+	if v1 != "2" {
+		t.Fatalf("Rotate returned version %q, want \"2\"", v1)
+	}
+	latest, err := a.Get(context.Background(), ref)
+	if err != nil || !bytes.Equal(latest, []byte("v2")) {
+		t.Fatalf("Get latest after Rotate = (%q, %v), want v2", latest, err)
+	}
+	old, err := a.Get(context.Background(), secret.Ref{Adaptor: "gsm", Key: ref.Key, Version: "1"})
+	if err != nil || !bytes.Equal(old, []byte("v1")) {
+		t.Fatalf("Get v1 after Rotate = (%q, %v), want v1", old, err)
+	}
+	if got := len(mustList(t, a, ref)); got != 2 {
+		t.Fatalf("ListVersions len = %d, want 2", got)
 	}
 }
 
@@ -477,8 +519,8 @@ func TestSecretIDMapping(t *testing.T) {
 func TestGetMissingKey(t *testing.T) {
 	a, _ := newTestAdaptor(t)
 	blob, err := a.Get(context.Background(), secret.Ref{Adaptor: "gsm", Key: "absent"})
-	if err == nil || !errors.Is(err, ErrNotFound) {
-		t.Fatalf("Get absent error = %v, want ErrNotFound", err)
+	if err == nil || !errors.Is(err, ErrNotFound) || !errors.Is(err, secret.ErrSecretNotFound) {
+		t.Fatalf("Get absent error = %v, want ErrNotFound wrapping secret.ErrSecretNotFound", err)
 	}
 	if blob != nil {
 		t.Fatalf("Get absent payload = %v, want nil", blob)
@@ -550,27 +592,29 @@ func TestPutDestroyedBuffer(t *testing.T) {
 	if err := a.Put(context.Background(), ref, buf); !errors.Is(err, secret.ErrBufferDestroyed) {
 		t.Fatalf("Put(destroyed) error = %v, want ErrBufferDestroyed", err)
 	}
+	if _, err := a.Rotate(context.Background(), ref, nil); !errors.Is(err, secret.ErrBufferDestroyed) {
+		t.Fatalf("Rotate(nil) error = %v, want ErrBufferDestroyed", err)
+	}
+	if _, err := a.Rotate(context.Background(), ref, buf); !errors.Is(err, secret.ErrBufferDestroyed) {
+		t.Fatalf("Rotate(destroyed) error = %v, want ErrBufferDestroyed", err)
+	}
 }
 
-func TestVersionTracksRotation(t *testing.T) {
+func TestVersionStoreTracksRotations(t *testing.T) {
 	a, _ := newTestAdaptor(t)
 	ref := secret.Ref{Adaptor: "gsm", Key: "rotating-key"}
 	put(t, a, ref, []byte("v1"))
-	v1, err := a.Version(context.Background(), ref)
-	if err != nil || v1 == "" {
-		t.Fatalf("Version v1 = (%q, %v)", v1, err)
+	v1 := rotate(t, a, ref, []byte("v2"))
+	v2 := rotate(t, a, ref, []byte("v3"))
+	if v1 != "2" || v2 != "3" {
+		t.Fatalf("Rotate versions = (%q, %q), want (2, 3)", v1, v2)
 	}
-	put(t, a, ref, []byte("v2"))
-	v2, err := a.Version(context.Background(), ref)
-	if err != nil || v2 == "" || v2 == v1 {
-		t.Fatalf("Version v2 = (%q, %v), want change from %q", v2, err, v1)
+	versions := mustList(t, a, ref)
+	if len(versions) != 3 || versions[0].ID != "1" || versions[1].ID != "2" || versions[2].ID != "3" {
+		t.Fatalf("ListVersions = %+v, want IDs 1,2,3", versions)
 	}
-	old, err := a.Version(context.Background(), secret.Ref{Adaptor: "gsm", Key: "rotating-key", Version: "1"})
-	if err != nil || old != v1 {
-		t.Fatalf("Version explicit v1 = (%q, %v), want %q", old, err, v1)
-	}
-	if _, err := a.Version(context.Background(), secret.Ref{Adaptor: "gsm", Key: "absent"}); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("Version absent error = %v, want ErrNotFound", err)
+	if _, err := a.ListVersions(context.Background(), secret.Ref{Adaptor: "gsm", Key: "absent"}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("ListVersions absent error = %v, want ErrNotFound", err)
 	}
 }
 
@@ -600,21 +644,15 @@ func TestGracePeriodAndDestroyedVersion(t *testing.T) {
 	if err != nil || !bytes.Equal(got, newPayload) {
 		t.Fatalf("Get latest after old destroyed = (%q, %v), want %q", got, err, newPayload)
 	}
-	if _, err := a.Version(context.Background(), secret.Ref{Adaptor: "gsm", Key: "grace-key", Version: "1"}); !errors.Is(err, ErrVersionDestroyed) {
-		t.Fatalf("Version destroyed = %v, want ErrVersionDestroyed", err)
-	}
 }
 
-func TestVersionRejectsDisabledVersion(t *testing.T) {
+func TestGetDisabledVersionFailsClosed(t *testing.T) {
 	a, fc := newTestAdaptor(t)
 	ref := secret.Ref{Adaptor: "gsm", Key: "disabled-key"}
 	put(t, a, ref, []byte("v1"))
 	fc.disable("disabled-key", "1")
-	if _, err := a.Version(context.Background(), secret.Ref{Adaptor: "gsm", Key: "disabled-key", Version: "1"}); !errors.Is(err, ErrVersionDisabled) {
-		t.Fatalf("Version disabled = %v, want ErrVersionDisabled", err)
-	}
-	if _, err := a.Get(context.Background(), secret.Ref{Adaptor: "gsm", Key: "disabled-key", Version: "1"}); err == nil {
-		t.Fatal("Get disabled version succeeded, want backend error")
+	if blob, err := a.Get(context.Background(), secret.Ref{Adaptor: "gsm", Key: "disabled-key", Version: "1"}); err == nil || blob != nil {
+		t.Fatalf("Get disabled version = (%q, %v), want nil + error", blob, err)
 	}
 }
 
@@ -673,9 +711,6 @@ func TestContextCanceled(t *testing.T) {
 	if _, err := a.Get(ctx, secret.Ref{Adaptor: "gsm", Key: "ctx-key"}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("Get canceled error = %v, want context.Canceled", err)
 	}
-	if _, err := a.Version(ctx, secret.Ref{Adaptor: "gsm", Key: "ctx-key"}); !errors.Is(err, context.Canceled) {
-		t.Fatalf("Version canceled error = %v, want context.Canceled", err)
-	}
 	buf, err := secret.NewBuffer([]byte("payload"))
 	if err != nil {
 		t.Skipf("locked memory unavailable: %v", err)
@@ -683,6 +718,9 @@ func TestContextCanceled(t *testing.T) {
 	defer func() { _ = buf.Destroy() }()
 	if err := a.Put(ctx, secret.Ref{Adaptor: "gsm", Key: "ctx-key"}, buf); !errors.Is(err, context.Canceled) {
 		t.Fatalf("Put canceled error = %v, want context.Canceled", err)
+	}
+	if _, err := a.Rotate(ctx, secret.Ref{Adaptor: "gsm", Key: "ctx-key"}, buf); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Rotate canceled error = %v, want context.Canceled", err)
 	}
 	_ = fc
 }
@@ -694,6 +732,9 @@ func TestInvalidRef(t *testing.T) {
 	}
 	if _, err := a.Get(context.Background(), secret.Ref{Key: "k", Version: "../1"}); !errors.Is(err, ErrInvalidRef) {
 		t.Fatalf("Get bad version error = %v, want ErrInvalidRef", err)
+	}
+	if _, err := a.Rotate(context.Background(), secret.Ref{Key: ""}, nil); !errors.Is(err, ErrInvalidRef) {
+		t.Fatalf("Rotate empty key error = %v, want ErrInvalidRef", err)
 	}
 }
 
@@ -718,8 +759,8 @@ func TestConcurrentReadsAndWrites(t *testing.T) {
 				if _, err := a.Get(context.Background(), ref); err != nil {
 					t.Errorf("Get: %v", err)
 				}
-				if _, err := a.Version(context.Background(), ref); err != nil {
-					t.Errorf("Version: %v", err)
+				if _, err := a.ListVersions(context.Background(), ref); err != nil {
+					t.Errorf("ListVersions: %v", err)
 				}
 			}
 		}(i)
@@ -730,380 +771,3 @@ func TestConcurrentReadsAndWrites(t *testing.T) {
 // Keep the SDK import referenced so the compile-time assertion below proves
 // *secretmanager.Client satisfies Client.
 var _ Client = (*secretmanager.Client)(nil)
-
-// fakeReceiver is a NotificationReceiver driven directly by tests.
-type fakeReceiver struct {
-	mu       sync.Mutex
-	sub      string
-	handle   func(context.Context, map[string]string, []byte)
-	calls    int
-	gen      int
-	failures int
-	started  chan struct{}
-}
-
-func newFakeReceiver() *fakeReceiver {
-	return &fakeReceiver{started: make(chan struct{}, 8)}
-}
-
-func (f *fakeReceiver) Receive(ctx context.Context, subscription string, handle func(context.Context, map[string]string, []byte)) error {
-	f.mu.Lock()
-	f.sub = subscription
-	f.handle = handle
-	f.calls++
-	f.gen++
-	gen := f.gen
-	fail := f.failures > 0
-	if fail {
-		f.failures--
-	}
-	f.mu.Unlock()
-
-	select {
-	case f.started <- struct{}{}:
-	default:
-	}
-	if fail {
-		f.mu.Lock()
-		if f.gen == gen {
-			f.handle = nil
-		}
-		f.mu.Unlock()
-		return errors.New("simulated receive failure")
-	}
-	<-ctx.Done()
-
-	f.mu.Lock()
-	if f.gen == gen {
-		f.handle = nil
-	}
-	f.mu.Unlock()
-	return nil
-}
-
-func (f *fakeReceiver) failNext(n int) {
-	f.mu.Lock()
-	f.failures = n
-	f.mu.Unlock()
-}
-
-func (f *fakeReceiver) waitStarted(t *testing.T) {
-	t.Helper()
-	select {
-	case <-f.started:
-	case <-time.After(2 * time.Second):
-		t.Fatal("notification receiver did not start")
-	}
-}
-
-func (f *fakeReceiver) subscription() string {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.sub
-}
-
-func (f *fakeReceiver) callCount() int {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.calls
-}
-
-func (f *fakeReceiver) emit(attrs map[string]string, data []byte) {
-	f.mu.Lock()
-	handle := f.handle
-	f.mu.Unlock()
-	if handle != nil {
-		handle(context.Background(), attrs, data)
-	}
-}
-
-func newWatcherAdaptor(t *testing.T, subscription string) (*Adaptor, *fakeClient, *fakeReceiver) {
-	t.Helper()
-	fc := newFakeClient("test-project")
-	fr := newFakeReceiver()
-	a, err := New(context.Background(), Config{
-		ProjectID:    "test-project",
-		Client:       fc,
-		Subscription: subscription,
-		Receiver:     fr,
-	})
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	return a, fc, fr
-}
-
-func versionAddedAttrs(secretResource, version string, extra map[string]string) map[string]string {
-	attrs := map[string]string{
-		"eventType":  "SECRET_VERSION_ADD",
-		"dataFormat": "JSON_API_V1",
-		"secretId":   secretResource,
-		"versionId":  secretResource + "/versions/" + version,
-		"timestamp":  "2026-12-17T00:00:00Z",
-	}
-	for k, v := range extra {
-		attrs[k] = v
-	}
-	return attrs
-}
-
-func waitEvent(t *testing.T, events <-chan secret.Event) secret.Event {
-	t.Helper()
-	select {
-	case ev := <-events:
-		return ev
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for watcher event")
-		return secret.Event{}
-	}
-}
-
-func expectNoEvent(t *testing.T, events <-chan secret.Event) {
-	t.Helper()
-	select {
-	case ev := <-events:
-		t.Fatalf("unexpected event: %+v", ev)
-	case <-time.After(50 * time.Millisecond):
-	}
-}
-
-func waitClosed(t *testing.T, events <-chan secret.Event) {
-	t.Helper()
-	deadline := time.After(2 * time.Second)
-	for {
-		select {
-		case _, ok := <-events:
-			if !ok {
-				return
-			}
-		case <-deadline:
-			t.Fatal("watcher events channel was not closed")
-		}
-	}
-}
-
-func TestParseSubscription(t *testing.T) {
-	project, id, err := parseSubscription("projects/other-project/subscriptions/my-sub", "default")
-	if err != nil || project != "other-project" || id != "my-sub" {
-		t.Fatalf("parse full = (%q, %q, %v)", project, id, err)
-	}
-	project, id, err = parseSubscription("short-sub", "default")
-	if err != nil || project != "default" || id != "short-sub" {
-		t.Fatalf("parse short = (%q, %q, %v)", project, id, err)
-	}
-	for _, bad := range []string{"", "projects/p/topics/t", "projects//subscriptions/s", "projects/p/subscriptions/", "a/b"} {
-		if _, _, err := parseSubscription(bad, "default"); !errors.Is(err, ErrInvalidSubscription) {
-			t.Fatalf("parseSubscription(%q) error = %v, want ErrInvalidSubscription", bad, err)
-		}
-	}
-}
-
-func TestNewInvalidSubscription(t *testing.T) {
-	fc := newFakeClient("test-project")
-	_, err := New(context.Background(), Config{
-		ProjectID:    "test-project",
-		Client:       fc,
-		Subscription: "projects/test-project/topics/not-a-sub",
-		Receiver:     newFakeReceiver(),
-	})
-	if !errors.Is(err, ErrInvalidSubscription) {
-		t.Fatalf("New invalid subscription error = %v, want ErrInvalidSubscription", err)
-	}
-}
-
-func TestWatcherDisabledIsIdle(t *testing.T) {
-	a, _ := newTestAdaptor(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	events, stop, err := a.Watch(ctx, secret.Ref{Adaptor: "gsm", Key: "idle-key"})
-	if err != nil {
-		t.Fatalf("Watch: %v", err)
-	}
-	if events == nil || stop == nil {
-		t.Fatal("Watch must return a channel and stop function")
-	}
-	expectNoEvent(t, events)
-	if err := stop(); err != nil {
-		t.Fatalf("stop: %v", err)
-	}
-	if err := stop(); err != nil {
-		t.Fatalf("second stop: %v", err)
-	}
-	waitClosed(t, events)
-}
-
-func TestWatcherMetadataEvents(t *testing.T) {
-	a, _, fr := newWatcherAdaptor(t, "projects/test-project/subscriptions/notif-sub")
-	ref := secret.Ref{Adaptor: "gsm", Key: "watcher/key"}
-	put(t, a, ref, []byte("spa1|v1"))
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	events, stop, err := a.Watch(ctx, ref)
-	if err != nil {
-		t.Fatalf("Watch: %v", err)
-	}
-	fr.waitStarted(t)
-	if got := fr.subscription(); got != "notif-sub" {
-		t.Fatalf("subscription = %q, want notif-sub", got)
-	}
-
-	sid, err := SecretID(ref.Key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	secretRes := "projects/test-project/secrets/" + sid
-
-	// Unrelated secret and other event types must be ignored.
-	fr.emit(versionAddedAttrs("projects/test-project/secrets/other", "9", nil), nil)
-	fr.emit(versionAddedAttrs(secretRes, "2", map[string]string{"eventType": "SECRET_VERSION_DESTROY"}), nil)
-	fr.emit(versionAddedAttrs(secretRes, "2", map[string]string{"eventType": "SECRET_ROTATE"}), nil)
-	fr.emit(map[string]string{"eventType": "SECRET_VERSION_ADD", "secretId": "projects/wrong/secrets/" + sid, "versionId": "projects/wrong/secrets/" + sid + "/versions/2"}, nil)
-	fr.emit(map[string]string{"eventType": "SECRET_VERSION_ADD", "secretId": secretRes, "versionId": secretRes + "/versions/"}, nil)
-	expectNoEvent(t, events)
-
-	fr.emit(versionAddedAttrs(secretRes, "2", nil), []byte(`{"name":"metadata-only"}`))
-	ev := waitEvent(t, events)
-	if ev.Ref != ref {
-		t.Fatalf("event ref = %+v, want %+v", ev.Ref, ref)
-	}
-	if ev.OldVersion != "1" || ev.NewVersion != "2" || ev.Reason != secret.EventNotify {
-		t.Fatalf("event = %+v, want old=1 new=2 notify", ev)
-	}
-
-	fr.emit(versionAddedAttrs(secretRes, "3", nil), nil)
-	ev = waitEvent(t, events)
-	if ev.OldVersion != "2" || ev.NewVersion != "3" || ev.Reason != secret.EventNotify {
-		t.Fatalf("second event = %+v, want old=2 new=3 notify", ev)
-	}
-
-	if err := stop(); err != nil {
-		t.Fatalf("stop: %v", err)
-	}
-	if err := stop(); err != nil {
-		t.Fatalf("second stop: %v", err)
-	}
-	waitClosed(t, events)
-	fr.emit(versionAddedAttrs(secretRes, "4", nil), nil) // must not panic or deliver
-}
-
-func TestWatcherSharedReceiveAndFanout(t *testing.T) {
-	a, _, fr := newWatcherAdaptor(t, "shared-sub")
-	refA := secret.Ref{Adaptor: "gsm", Key: "key-a"}
-	refB := secret.Ref{Adaptor: "gsm", Key: "key-b"}
-	put(t, a, refA, []byte("a1"))
-	put(t, a, refB, []byte("b1"))
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	eventsA, stopA, err := a.Watch(ctx, refA)
-	if err != nil {
-		t.Fatalf("Watch A: %v", err)
-	}
-	fr.waitStarted(t)
-	eventsB, stopB, err := a.Watch(ctx, refB)
-	if err != nil {
-		t.Fatalf("Watch B: %v", err)
-	}
-	if got := fr.callCount(); got != 1 {
-		t.Fatalf("Receive calls = %d, want 1 shared loop", got)
-	}
-
-	sidA, _ := SecretID(refA.Key)
-	sidB, _ := SecretID(refB.Key)
-	fr.emit(versionAddedAttrs("projects/test-project/secrets/"+sidB, "2", nil), nil)
-	evB := waitEvent(t, eventsB)
-	if evB.Ref.Key != refB.Key || evB.OldVersion != "1" || evB.NewVersion != "2" {
-		t.Fatalf("event B = %+v", evB)
-	}
-	expectNoEvent(t, eventsA)
-
-	// Stopping one watcher must not disturb the shared receive loop.
-	if err := stopA(); err != nil {
-		t.Fatalf("stop A: %v", err)
-	}
-	waitClosed(t, eventsA)
-	fr.emit(versionAddedAttrs("projects/test-project/secrets/"+sidA, "2", nil), nil)
-	expectNoEvent(t, eventsB)
-	fr.emit(versionAddedAttrs("projects/test-project/secrets/"+sidB, "3", nil), nil)
-	evB = waitEvent(t, eventsB)
-	if evB.OldVersion != "2" || evB.NewVersion != "3" {
-		t.Fatalf("event B second = %+v", evB)
-	}
-	if err := stopB(); err != nil {
-		t.Fatalf("stop B: %v", err)
-	}
-	waitClosed(t, eventsB)
-}
-
-func TestWatcherContextCancel(t *testing.T) {
-	a, _, fr := newWatcherAdaptor(t, "ctx-sub")
-	ref := secret.Ref{Adaptor: "gsm", Key: "ctx-watch"}
-	put(t, a, ref, []byte("v1"))
-
-	ctx, cancel := context.WithCancel(context.Background())
-	events, stop, err := a.Watch(ctx, ref)
-	if err != nil {
-		t.Fatalf("Watch: %v", err)
-	}
-	fr.waitStarted(t)
-	cancel()
-	waitClosed(t, events)
-	if err := stop(); err != nil {
-		t.Fatalf("stop after cancel: %v", err)
-	}
-
-	if _, _, err := a.Watch(context.Background(), secret.Ref{Adaptor: "gsm", Key: ""}); !errors.Is(err, ErrInvalidRef) {
-		t.Fatalf("Watch empty key error = %v, want ErrInvalidRef", err)
-	}
-}
-
-func TestWatcherRetriesAfterReceiveError(t *testing.T) {
-	fc := newFakeClient("test-project")
-	fr := newFakeReceiver()
-	fr.failNext(1)
-	errCh := make(chan error, 4)
-	a, err := New(context.Background(), Config{
-		ProjectID:    "test-project",
-		Client:       fc,
-		Subscription: "retry-sub",
-		Receiver:     fr,
-		OnWatchError: func(err error) { errCh <- err },
-	})
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	ref := secret.Ref{Adaptor: "gsm", Key: "retry-key"}
-	put(t, a, ref, []byte("spa1|v1"))
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	events, stop, err := a.Watch(ctx, ref)
-	if err != nil {
-		t.Fatalf("Watch: %v", err)
-	}
-	defer func() { _ = stop() }()
-
-	fr.waitStarted(t)
-	select {
-	case got := <-errCh:
-		if got == nil {
-			t.Fatal("OnWatchError got nil error")
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("OnWatchError was not called")
-	}
-	// The shared receive loop must restart after the transient failure.
-	fr.waitStarted(t)
-	if got := fr.callCount(); got < 2 {
-		t.Fatalf("Receive calls = %d, want retry after failure", got)
-	}
-
-	sid, _ := SecretID(ref.Key)
-	secretRes := "projects/test-project/secrets/" + sid
-	fr.emit(versionAddedAttrs(secretRes, "2", nil), nil)
-	ev := waitEvent(t, events)
-	if ev.OldVersion != "1" || ev.NewVersion != "2" || ev.Reason != secret.EventNotify {
-		t.Fatalf("event after retry = %+v", ev)
-	}
-}

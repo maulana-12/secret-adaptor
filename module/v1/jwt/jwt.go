@@ -20,10 +20,16 @@ import (
 	"github.com/maulana-12/secret-plugable-adaptor/secret"
 )
 
-// Registry names used by Hub.Execute.
+// Registry names and exclusive Ref owned by the JWT module adaptors.
 const (
 	SignOpName   = "jwt-hs256"
 	VerifyOpName = "jwt-hs256-verify"
+
+	// DefaultRefKey is the logical Ref.Key shared by the signer and verifier:
+	// both consume the same HMAC key material. Because each Hub accepts only
+	// one module adaptor per Ref, a process that serves both directions should
+	// run them as separate Hubs (or register only the op it needs).
+	DefaultRefKey = "jwt-hs256/hmac-key"
 )
 
 // ErrEmptyKey is returned when the plaintext HMAC key is empty. An empty key
@@ -43,13 +49,24 @@ type SignOp struct{}
 // Name implements secret.OpAdaptor.
 func (SignOp) Name() string { return SignOpName }
 
-// SecretSpec implements secret.SecretSpecProvider: rotations performed for
-// this op (hub.RotateFor, hub.RotateForOps, or CLI rotate --op) generate a
-// 256-bit raw secret that is consumed directly as HMAC key material. The
-// declaration is metadata only — the Hub still generates, locks, seals, and
-// fans out the material, and validates the spec fail-closed at RegisterOp.
+// Ref implements secret.OpAdaptor: the signer exclusively owns the HMAC key
+// secret Ref.
+func (SignOp) Ref() secret.Ref { return secret.Ref{Key: DefaultRefKey} }
+
+// SecretSpec implements secret.OpAdaptor: rotations performed for this op via
+// hub.RotateFor generate a 256-bit raw secret that is consumed directly as
+// HMAC key material. The declaration is metadata only — the Hub still
+// generates, locks, seals, and stores the material, and validates the spec
+// fail-closed at RegisterOp.
 func (SignOp) SecretSpec() secret.SecretSpec {
 	return secret.SecretSpec{EntropyBits: hmacKeyBits, Format: secret.SecretFormatRaw}
+}
+
+// Lifecycle implements secret.OpAdaptor: keep the latest two HMAC key
+// versions, rotate after 24 hours via hub.RotateNotify, and retire old
+// versions after a one-hour grace window.
+func (SignOp) Lifecycle() secret.LifecyclePolicy {
+	return secret.LifecyclePolicy{MaxKeep: 2, TTL: 24 * time.Hour, GraceTTL: time.Hour}
 }
 
 // Run implements secret.OpAdaptor.
@@ -111,11 +128,21 @@ type VerifyOp struct {
 // Name implements secret.OpAdaptor.
 func (VerifyOp) Name() string { return VerifyOpName }
 
-// SecretSpec implements secret.SecretSpecProvider with the same declaration
-// as SignOp: both ops consume the same HMAC key, so rotations resolved
-// against either (or both, via hub.RotateForOps) yield a 256-bit raw key.
+// Ref implements secret.OpAdaptor: the verifier exclusively owns the same
+// logical HMAC key secret Ref as SignOp.
+func (VerifyOp) Ref() secret.Ref { return secret.Ref{Key: DefaultRefKey} }
+
+// SecretSpec implements secret.OpAdaptor with the same declaration as
+// SignOp: both ops consume the same HMAC key, so rotations resolved against
+// either yield a 256-bit raw key.
 func (VerifyOp) SecretSpec() secret.SecretSpec {
 	return secret.SecretSpec{EntropyBits: hmacKeyBits, Format: secret.SecretFormatRaw}
+}
+
+// Lifecycle implements secret.OpAdaptor with the same lifecycle policy as
+// SignOp.
+func (VerifyOp) Lifecycle() secret.LifecyclePolicy {
+	return secret.LifecyclePolicy{MaxKeep: 2, TTL: 24 * time.Hour, GraceTTL: time.Hour}
 }
 
 // Run implements secret.OpAdaptor.

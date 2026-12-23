@@ -4,7 +4,7 @@ go 1.27.5
 
 require (
 	github.com/hashicorp/vault/api v1.23.0
-	github.com/maulana-12/secret-plugable-adaptor v0.1.5
+	github.com/maulana-12/secret-plugable-adaptor v0.2.0
 )
 
 require (
