@@ -1,7 +1,8 @@
 # e2e — Integrasi dengan Hub upstream
 
 Status: **implemented** — uji end-to-end memakai `secret.Hub` asli dari
-`secret-plugable-adaptor v0.2.0` (kontrak M7), tanpa kredensial produksi.
+`secret-plugable-adaptor v0.2.1` (kontrak M7 + remediasi audit 2026-12-28),
+tanpa kredensial produksi.
 
 Modul ini adalah modul Go test-only (`github.com/maulana-12/secret-adaptor/e2e`)
 yang merangkai adaptor nyata dengan Hub upstream:
@@ -32,11 +33,15 @@ yang merangkai adaptor nyata dengan Hub upstream:
   2. `Hub.RotateFor` kedua menulis versi baru tanpa menghapus versi lama; event
      berisi `OldVersion`/`NewVersion`; token lama gagal dengan kunci terbaru
      tetapi tetap terverifikasi lewat `Ref{Version: "1"}` (grace period).
-  3. `Hub.Rewrap` dengan `TransitionPolicy{Mode: TransitionDuration}`:
-     cache terbaru di-seal ulang dengan kunci envelope baru, versi lama tetap
-     bisa di-refresh dan dibuka dalam mode dual-read selama window, lalu
-     gagal closed (`secret.ErrKeyNotFound`) setelah window habis dan kunci
-     lama di-wipe. Jumlah versi backend tetap dua.
+  3. `Hub.Rewrap` dengan `TransitionPolicy{Mode: TransitionDuration}`
+     (upstream v0.2.1, rewrap persisten): envelope ter-enkripsi-ulang ditulis
+     ke backend sebagai **versi baru** (nilai secret tidak berubah) sebelum
+     kunci baru dipromosikan — backend latest ter-seal kunci baru, token
+     pra-rewrap identik dengan token pasca-rewrap, dan retensi module
+     (`MaxKeep`) memangkas versi terlama. Selama window, latest melayani
+     `Refresh` + `Exec` seperti biasa; setelah window kunci lama di-wipe dari
+     keyring tetapi secret **tetap terbaca** dari envelope yang ter-persist
+     (fail-closed hanya untuk envelope versi lama).
 - `TestEndToEndRelayVaultAndFakeAdaptor`
   - `Hub.Relay` dua arah Vault ↔ fake adaptor menyalin ciphertext `spa1`
     byte-identical, dan token tetap terverifikasi dari tujuan relay.

@@ -40,8 +40,8 @@ github.com/googleapis/enterprise-certificate-proxy v0.3.26 h1:tUkykWT2z14BrEzpDR
 github.com/googleapis/enterprise-certificate-proxy v0.3.26/go.mod h1:aS/AqV2rt5SAjRYqyz5Jl6DumcsGb8jClwvux6Glpok=
 github.com/googleapis/gax-go/v2 v2.27.1 h1:inIJN95bs7elpT5vLMPVrH15REtfKuny3Wpdc7Q+7xA=
 github.com/googleapis/gax-go/v2 v2.27.1/go.mod h1:pOEcLAqFkNzvxW2TbbXzRoOc7BFAoDWj7n0QniBN/9o=
-github.com/maulana-12/secret-plugable-adaptor v0.2.0 h1:aCHgD4pFdEhiwPs5NGIWdd/Cly3nKp9alzGJvVKkWfA=
-github.com/maulana-12/secret-plugable-adaptor v0.2.0/go.mod h1:5FT7bt0u4l3HWOJMZTXGRjXTwiHdMM2jfsqPRcGoPz0=
+github.com/maulana-12/secret-plugable-adaptor v0.2.1 h1:OiPXZo+AcxGCLfnK3Lcd16vG55A4vJK+M6w1hJPW83g=
+github.com/maulana-12/secret-plugable-adaptor v0.2.1/go.mod h1:5FT7bt0u4l3HWOJMZTXGRjXTwiHdMM2jfsqPRcGoPz0=
 github.com/planetscale/vtprotobuf v0.6.1-0.20240319094008-0393e58bdf10 h1:GFCKgmp0tecUJ0sJuv4pzYCqS9+RGSn52M3FUwPs+uo=
 github.com/planetscale/vtprotobuf v0.6.1-0.20240319094008-0393e58bdf10/go.mod h1:t/avpk3KcrXxUnYOhZhMXJlSEyie6gQbtLq5NM3loB8=
 github.com/stretchr/testify v1.12.1 h1:EuwCh5fleGS7H32xRwO3wRGT7DxrDhLAT6FF8MpWDWE=

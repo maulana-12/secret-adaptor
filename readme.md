@@ -13,7 +13,9 @@ Core, locked-RAM enclave, envelope `spa1`, dan `KeyProvider` tetap milik
 upstream. Repo ini **tidak** menyalin atau mem-fork core; setiap adaptor
 mengimpor API publik upstream sebagai library.
 
-> **Status: adaptor inti lengkap — ter-pin upstream `v0.2.0` (kontrak M7).**
+> **Status: adaptor inti lengkap — ter-pin upstream `v0.2.1` (kontrak M7 +
+> remediasi audit 2026-12-28: rewrap persisten, audit trail penuh,
+> hardening fail-closed).**
 > GSM (`vault/v1/google-secret`) dengan
 > `Name`/`Get`/`Put`/`Rotate` + `VersionStore`, HashiCorp Vault KV v2
 > (`vault/v1/hashicorp`) dengan `Name`/`Get`/`Put`/`Rotate` + `VersionStore`,
@@ -21,8 +23,8 @@ mengimpor API publik upstream sebagai library.
 > `Run` (sign + verify, 256-bit raw) semuanya implemented dan lulus
 > conformance. Uji end-to-end dengan Hub upstream (`e2e/`) lulus, termasuk
 > `OpCall`/`OpRunner`/`WatchResult`, `Hub.RotateFor`, `Hub.RotateNotify`,
-> `Hub.Prune` (melindungi versi latest), `Relay`, dan `Rewrap` dengan
-> `TransitionPolicy`. Bucket `others`/`other` siap untuk adaptor berikutnya.
+> `Hub.Prune` (melindungi versi latest), `Relay`, dan `Rewrap` persisten
+> dengan `TransitionPolicy`. Bucket `others`/`other` siap untuk adaptor berikutnya.
 > Lihat [matriks adaptor](#matriks-adaptor).
 
 ## Layout
@@ -99,7 +101,8 @@ Catatan:
   `RotateFor(ctx, opName, targets...)` (memakai `SecretSpec` module),
   `RotateNotify(ctx)` (TTL module → Put/Rotate + prune), `Prune(ctx, ref,
   targets...)` (memakai `LifecyclePolicy` module pemilik ref), `Relay`, dan
-  `Rewrap`. Kebijakan retensi milik module adaptor, bukan vault adaptor.
+  `Rewrap` persisten. Kebijakan retensi milik module adaptor, bukan vault
+  adaptor.
 - **JWT:** `SignOp` dan `VerifyOp` berbagi `DefaultRefKey` karena memakai kunci
   HMAC yang sama. Karena satu Hub hanya menerima satu module per `Ref`, proses
   yang melayani sign dan verify sekaligus menjalankan keduanya di Hub terpisah
@@ -110,7 +113,7 @@ Catatan:
 
 ## Cara pakai
 
-Contoh di bawah memakai API publik upstream `v0.2.0`. Pola yang sama dipakai
+Contoh di bawah memakai API publik upstream `v0.2.1`. Pola yang sama dipakai
 di `e2e/e2e_test.go` (dengan fake server Vault dan kunci sementara).
 
 ### 1. Vault adaptor tersedia
@@ -130,6 +133,7 @@ dibuat Hub).
 ```go
 import (
     "context"
+    "log"
 
     "github.com/maulana-12/secret-adaptor/vault/v1/hashicorp"
     "github.com/maulana-12/secret-plugable-adaptor/secret"
@@ -147,12 +151,20 @@ func newVaultHub(ctx context.Context) (*secret.Hub, error) {
         return nil, err
     }
 
-    // File kunci envelope 32 byte, mode 0600.
+    // File kunci envelope 32 byte, mode 0600/0400, bukan symlink (fail-closed
+    // sejak upstream v0.2.1); keyID maksimal 128 karakter.
     kp, err := secret.NewFileKeyProvider("k1", "/etc/app/master.key")
     if err != nil {
         return nil, err
     }
-    hub, err := secret.New(secret.WithKeyProvider(kp))
+
+    // AuditLogger value-free: hanya metadata (action/outcome/ref), tidak pernah
+    // nilai secret. Sejak v0.2.1 Hub mengaudit register/register-op/set-default/
+    // execute/rotate/relay/rewrap/refresh/prune/spot-claim/close.
+    audit := secret.AuditLoggerFunc(func(_ context.Context, e secret.AuditEvent) {
+        log.Printf("audit action=%s outcome=%s ref=%s", e.Action, e.Outcome, e.Ref)
+    })
+    hub, err := secret.New(secret.WithKeyProvider(kp), secret.WithAuditLogger(audit))
     if err != nil {
         return nil, err
     }
@@ -164,6 +176,11 @@ func newVaultHub(ctx context.Context) (*secret.Hub, error) {
     }
     return hub, nil // adaptor `v` tidak pernah dikembalikan ke BE
 }
+
+// Pemanggil wajib menutup hub saat shutdown (menghentikan prune loop, wipe
+// keyring/cache, menutup spot pool):
+//
+//	defer func() { _ = hub.Close() }()
 ```
 
 Alur BE untuk vault (tanpa menyentuh adaptor):
@@ -204,6 +221,7 @@ migrasi, atau test di luar proses BE.
 ```go
 import (
     "context"
+    "log"
 
     "github.com/maulana-12/secret-adaptor/vault/v1/google-secret"
     "github.com/maulana-12/secret-plugable-adaptor/secret"
@@ -220,11 +238,19 @@ func newGSMHub(ctx context.Context) (*secret.Hub, func() error, error) {
     }
     closeClient := func() error { return g.Close() } // panggil saat shutdown
 
+    // File kunci envelope 32 byte, mode 0600/0400, bukan symlink; keyID
+    // maksimal 128 karakter.
     kp, err := secret.NewFileKeyProvider("k1", "/etc/app/master.key")
     if err != nil {
         return nil, nil, err
     }
-    hub, err := secret.New(secret.WithKeyProvider(kp))
+
+    // AuditLogger value-free (lihat contoh HashiCorp) — wajib untuk jejak
+    // audit operasi security-relevan sejak upstream v0.2.1.
+    audit := secret.AuditLoggerFunc(func(_ context.Context, e secret.AuditEvent) {
+        log.Printf("audit action=%s outcome=%s ref=%s", e.Action, e.Outcome, e.Ref)
+    })
+    hub, err := secret.New(secret.WithKeyProvider(kp), secret.WithAuditLogger(audit))
     if err != nil {
         return nil, nil, err
     }
@@ -412,8 +438,14 @@ Rotasi adalah masalah inti repo adaptor ini:
 
 - **Dua lapis rotasi:** rotasi **nilai secret** (versi baru di backend lewat
   `Adaptor.Put`/`Adaptor.Rotate` dan `VersionStore`) dan rotasi **kunci
-  envelope** (`hub.Rewrap`: dual-read → reencrypt → retire dengan
-  `secret.TransitionPolicy` `immediate`|`duration`, default 24 jam).
+  envelope** (`hub.Rewrap`: dual-read → re-encrypt → **persist versi baru ke
+  backend** → promosi & retire, dengan `secret.TransitionPolicy`
+  `immediate`|`duration`, default 24 jam). Sejak upstream v0.2.1 rewrap
+  bersifat persisten dan fail-closed: envelope ter-enkripsi-ulang ditulis ke
+  vault sebagai versi baru (nilai secret tidak berubah) sebelum kunci baru
+  dipromosikan; kegagalan tulis backend membatalkan transisi tanpa mengubah
+  state, dan rewrap diserialisasi per Hub (adaptor yang memanggil balik
+  `hub.Rewrap` akan deadlock — jangan lakukan).
 - **Grace period:** setelah versi baru dibuat, versi lama harus tetap bisa
   dibaca lewat `Ref.Version` selama window retensi. Adaptor:
   - tidak menghapus versi saat `Put`/`Rotate`; module mendeklarasikan
@@ -457,14 +489,14 @@ ini untuk pengembangan lokal:
 | E2E (test-only) | `github.com/maulana-12/secret-adaptor/e2e` |
 
 Rilis per modul memakai tag berprefiks path (mis.
-`vault/v1/google-secret/v0.2.0`, `vault/v1/hashicorp/v0.2.0`,
-`module/v1/jwt/v0.2.0`). Modul `e2e` test-only tidak dirilis sebagai library.
+`vault/v1/google-secret/v0.2.1`, `vault/v1/hashicorp/v0.2.1`,
+`module/v1/jwt/v0.2.1`). Modul `e2e` test-only tidak dirilis sebagai library.
 
 Adaptor baru di bucket mendapat module path mengikuti path-nya, mis.
 `github.com/maulana-12/secret-adaptor/vault/v1/others/<backend>`.
 
 Semua modul memakai Go `1.27.5`, sama dengan upstream, dan saat ini ter-pin
-pada upstream `v0.2.0`. Saat mulai mengimplementasikan adaptor:
+pada upstream `v0.2.1`. Saat mulai mengimplementasikan adaptor:
 
 ```bash
 cd vault/v1/google-secret
@@ -563,6 +595,12 @@ Catatan produksi:
 - Provisioning IAM dan TTL/destruction policy native backend
   (`version_destroy_ttl` GSM, `max_versions`/`delete_version_after` Vault) tetap
   tanggung jawab operator; bila dipasang, set nilainya ≥ grace window.
+- Hardening sejak upstream v0.2.1: `WithCache` menolak TTL negatif
+  (fail-closed), keyID `KeyProvider` dan kunci envelope dibatasi 128 karakter
+  (`envelope.MaxKeyIDLen`), dan `FileKeyProvider` menolak keyfile symlink
+  (cek tipe/perm/size pada handle yang benar-benar dibaca).
+- Kontrak `OpCall` single-use: `WatchResult` pada call yang tidak pernah
+  `Exec` akan block selamanya by design — exec tepat satu kali per call.
 
 Integration test backend asli berada di balik build tag `integration` dan
 tidak berjalan di CI default. Workflow

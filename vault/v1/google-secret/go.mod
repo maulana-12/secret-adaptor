@@ -5,7 +5,7 @@ go 1.27.5
 require (
 	cloud.google.com/go/secretmanager v1.26.0
 	github.com/googleapis/gax-go/v2 v2.27.1
-	github.com/maulana-12/secret-plugable-adaptor v0.2.0
+	github.com/maulana-12/secret-plugable-adaptor v0.2.1
 	google.golang.org/api v0.319.0
 	google.golang.org/grpc v1.86.0
 	google.golang.org/protobuf v1.36.12

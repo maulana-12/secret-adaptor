@@ -103,7 +103,11 @@ func New(cfg Config) (*Adaptor, error)
 - Bila operator tetap memasang `max_versions`/`delete_version_after` native,
   setel ≥ grace window karena itu penghapusan tambahan di luar kendali Hub.
 - Ciphertext hasil re-seal `hub.Rewrap` disimpan byte-identical sebagai versi
-  baru di field `value` (base64).
+  baru di field `value` (base64). Sejak upstream v0.2.1 rewrap bersifat
+  persisten: Hub **selalu** menulis envelope ter-enkripsi-ulang ke backend
+  sebagai versi baru (nilai secret tidak berubah) sebelum mempromosikan
+  kunci baru; kegagalan tulis backend membatalkan transisi tanpa mengubah
+  state.
 
 ## Test
 
@@ -139,7 +143,7 @@ func New(cfg Config) (*Adaptor, error)
 
 ## Status TODO
 
-- [x] `go.mod` + SDK `github.com/hashicorp/vault/api` + upstream `v0.2.0`
+- [x] `go.mod` + SDK `github.com/hashicorp/vault/api` + upstream `v0.2.1`
 - [x] implementasi `Name`/`Get`/`Put`/`Rotate`
 - [x] `VersionStore` (`ListVersions`/`DeleteVersion`)
 - [x] conformance test + test rotasi/grace + fail-closed

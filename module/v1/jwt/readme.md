@@ -91,7 +91,7 @@ Aturan:
 
 ## Status TODO
 
-- [x] `go.mod` + upstream `secret-plugable-adaptor v0.2.0`
+- [x] `go.mod` + upstream `secret-plugable-adaptor v0.2.1`
 - [x] `SignOp` (`jwt-hs256`)
 - [x] `VerifyOp` (`jwt-hs256-verify`)
 - [x] conformance + vector test + fail-closed + grace dual-ref

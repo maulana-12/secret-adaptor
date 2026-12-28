@@ -60,7 +60,10 @@ oleh `Rotate` dan dapat dibaca lewat `ListVersions`.
   tidak valid membuat Hub fail-closed (`ErrInvalidVersionOrder`). Adaptor tidak
   memakai `version_destroy_ttl` GSM.
 - Ciphertext hasil re-seal `hub.Rewrap` disimpan byte-identical sebagai versi
-  baru.
+  baru. Sejak upstream v0.2.1 rewrap bersifat persisten: Hub **selalu**
+  menulis envelope ter-enkripsi-ulang ke backend sebagai versi baru (nilai
+  secret tidak berubah) sebelum mempromosikan kunci baru; kegagalan tulis
+  backend membatalkan transisi tanpa mengubah state.
 
 ## Konfigurasi
 
@@ -117,7 +120,7 @@ func SecretID(key string) (string, error)
 
 ## Status TODO
 
-- [x] `go.mod` + SDK (`cloud.google.com/go/secretmanager`, upstream `v0.2.0`)
+- [x] `go.mod` + SDK (`cloud.google.com/go/secretmanager`, upstream `v0.2.1`)
 - [x] implementasi `Name`/`Get`/`Put`/`Rotate`
 - [x] `VersionStore` (`ListVersions`/`DeleteVersion`)
 - [x] conformance test + test rotasi/grace + retensi

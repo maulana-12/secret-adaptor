@@ -673,7 +673,10 @@ func TestEndToEndRotateJWTGraceAndDurationRewrap(t *testing.T) {
 		t.Fatalf("pinned verify payload = %s, want %s", res.Out, claims1)
 	}
 
-	// Rewrap envelope key k1 -> k2 with a bounded dual-read window.
+	// Rewrap envelope key k1 -> k2 (upstream v0.2.1: persistent rewrap). The
+	// re-encrypted envelope is written to the backend as a NEW version
+	// (secret value unchanged) BEFORE the new key is promoted; a backend
+	// write failure aborts the transition leaving the old state untouched.
 	window := 2 * time.Second
 	if err := env.hub.Rewrap(ctx, ref, secret.RewrapOptions{
 		NewKeyID:       "k2",
@@ -686,16 +689,34 @@ func TestEndToEndRotateJWTGraceAndDurationRewrap(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Rewrap: %v", err)
 	}
-	started := time.Now()
 
-	// Latest cached entry is now sealed under k2 and remains usable.
-	tokenAfterRewrap := env.sign(t, claims2)
-	if !bytes.HasPrefix(tokenAfterRewrap, []byte("eyJ")) {
-		t.Fatalf("sign after rewrap returned %q", tokenAfterRewrap)
+	// The backend latest is now sealed under k2 (direct adaptor access is
+	// operator/tooling territory, not a BE path).
+	latestBlob, err := env.vault.Get(ctx, ref)
+	if err != nil {
+		t.Fatalf("Get latest after rewrap: %v", err)
+	}
+	if !bytes.Contains(latestBlob, []byte("|k2|")) {
+		t.Fatalf("backend latest after rewrap = %q, want envelope sealed under k2", latestBlob)
 	}
 
-	// During the window, refreshing re-pulls the k1-sealed backend envelope;
-	// the Hub dual-reads it with the retired key.
+	// Secret VALUE is unchanged: signing the same claims before and after
+	// the envelope-key rewrap yields the identical HMAC token.
+	tokenAfterRewrap := env.sign(t, claims2)
+	if !bytes.Equal(tokenAfterRewrap, token2) {
+		t.Fatalf("sign after rewrap differs from pre-rewrap token: secret value must not change on rewrap")
+	}
+
+	// Retention ran as part of the rewrap: a new version was persisted and
+	// the module Lifecycle (MaxKeep 2) pruned the oldest one.
+	if got := env.store.versionCount(key); got != 2 {
+		t.Fatalf("backend version count after rewrap = %d, want 2 (rewrap persisted a version; module MaxKeep=2 pruned the oldest)", got)
+	}
+	started := time.Now()
+
+	// During the window the latest envelope (k2) serves normally through
+	// Refresh + Exec; the retired k1 key stays dual-readable in the keyring
+	// for any pinned old-version envelope still present.
 	if _, err := env.hub.Refresh(ctx, ref); err != nil {
 		t.Fatalf("Refresh during window: %v", err)
 	}
@@ -706,17 +727,17 @@ func TestEndToEndRotateJWTGraceAndDurationRewrap(t *testing.T) {
 		t.Fatalf("window assertions took %v, already past %v window", elapsed, window)
 	}
 
-	// After the window expires, the retired envelope key is wiped: the old
-	// backend version is still present, but Hub must fail closed.
+	// After the window expires the retired k1 key is wiped from the keyring,
+	// but the secret stays fully readable: the persisted k2 envelope is the
+	// durable source of truth (upstream P0-1 fix — the old rewrap only
+	// replaced the cache copy, so the value became unreadable once the old
+	// key was retired).
 	time.Sleep(window - time.Since(started) + 250*time.Millisecond)
 	if _, err := env.hub.Refresh(ctx, ref); err != nil {
 		t.Fatalf("Refresh after window: %v", err)
 	}
-	if out, err := executeCall(t, env.signRunner, claims2); !errors.Is(err, secret.ErrKeyNotFound) || out.Out != nil {
-		t.Fatalf("execute after window = (%s, %v), want nil + ErrKeyNotFound", out.Out, err)
-	}
-	if got := env.store.versionCount(key); got != 2 {
-		t.Fatalf("backend version count after rewrap = %d, want 2 (rewrap never deletes versions)", got)
+	if _, err := executeCall(t, env.signRunner, claims2); err != nil {
+		t.Fatalf("execute after window: %v", err)
 	}
 }
 
