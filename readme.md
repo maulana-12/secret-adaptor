@@ -597,8 +597,9 @@ Catatan produksi:
   tanggung jawab operator; bila dipasang, set nilainya ≥ grace window.
 - Hardening sejak upstream v0.2.1: `WithCache` menolak TTL negatif
   (fail-closed), keyID `KeyProvider` dan kunci envelope dibatasi 128 karakter
-  (`envelope.MaxKeyIDLen`), dan `FileKeyProvider` menolak keyfile symlink
-  (cek tipe/perm/size pada handle yang benar-benar dibaca).
+  oleh upstream (fail-closed di provider dan parser envelope), dan
+  `FileKeyProvider` menolak keyfile symlink (cek tipe/perm/size pada handle
+  yang benar-benar dibaca).
 - Kontrak `OpCall` single-use: `WatchResult` pada call yang tidak pernah
   `Exec` akan block selamanya by design — exec tepat satu kali per call.
 
